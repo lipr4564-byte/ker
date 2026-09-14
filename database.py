@@ -12,20 +12,45 @@ from config import DB_FILE, USERS_FILE, DEFAULT_YEAR, CONQUERED_FILE, WIPE_FILE
 def _load(path: str) -> dict:
     if not os.path.exists(path):
         return {}
-    with open(path, "r", encoding="utf-8") as f:
-        try:
+    try:
+        # errors="replace" спасает от падений из-за битых символов в utf-8
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
             return json.load(f)
-        except json.JSONDecodeError:
-            return {}
+    except (json.JSONDecodeError, UnicodeDecodeError, Exception) as e:
+        print(f"[ERROR] Ошибка чтения {path}: {e}. Файл повреждён.")
+        # Создаем резервную копию битого файла, чтобы бот не падал и данные не пропали бесследно
+        if os.path.exists(path):
+            try:
+                corrupted_backup = f"{path}.corrupted_{int(datetime.now().timestamp())}"
+                os.rename(path, corrupted_backup)
+                print(f"[INFO] Повреждённый файл переименован в: {corrupted_backup}")
+            except Exception:
+                pass
+        return {}
 
 
 def _save(path: str, data: dict):
-    os.makedirs(
-        os.path.dirname(path) if os.path.dirname(path) else ".",
-        exist_ok=True
-    )
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    dir_name = os.path.dirname(path)
+    if dir_name:
+        os.makedirs(dir_name, exist_ok=True)
+
+    tmp_path = f"{path}.tmp"
+    try:
+        # Сначала записываем данные во временный файл
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())  # Принудительно сбрасываем кэш на физический диск
+
+        # Атомарная замена: файл заменяется мгновенно, данные не повредятся при сбое
+        os.replace(tmp_path, path)
+    except Exception as e:
+        print(f"[ERROR] Ошибка сохранения {path}: {e}")
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
 
 # ===================== БАЗА РЕГИСТРАЦИЙ =====================
