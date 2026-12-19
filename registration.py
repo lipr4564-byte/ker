@@ -2,7 +2,16 @@
 Обработчики регистрации
 """
 
+import asyncio
 import uuid
+from hashlib import sha256
+import database as db
+from applications import Refused, active, catalog, end_contract, resolve, route, season, stamp, submit
+from config import REQUEST_TTL_HOURS
+from data_loader import find_parent_country
+from keyboards import admin_panel_kb, cancel_to_main_kb
+from premium_emoji import btn
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 from html import escape
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery
@@ -12,26 +21,22 @@ from aiogram.enums import ChatType
 
 from config import OWNER_ID, MAX_RELOCATIONS, GROUP_ID, TOPIC_ID
 from database import (
-    get_current_year, get_user_registration, is_slot_occupied,
-    register_slot, unregister_slot, get_user_relocations,
-    increment_relocations, is_slot_conquered,
+    get_current_year, get_user_registration,
+    unregister_slot, get_user_relocations,
     get_reg_message_id, set_reg_message_id
 )
 from data_loader import (
-    get_all_countries, get_regular_countries, get_superpowers,
-    get_pmcs, get_mo, get_vice, get_terror, get_other,
-    get_interesting_countries, find_slot_by_name, find_slot_by_key,
-    get_data_year, get_slots_for_year,
+    get_superpowers,
+    get_data_year,
 )
 from keyboards import (
     reg_type_kb, mo_vice_choice_kb, interesting_countries_kb,
-    pmc_kb, mo_kb, vice_kb, terror_kb, other_kb,
+    pmc_kb, mo_kb, vice_kb, terror_kb, _slot_buttons,
     confirm_kb, unregister_confirm_kb, approve_deny_kb, main_menu_kb
 )
-from messages import build_reg_message, TYPE_NAMES, TYPE_NAMES_ACCUSATIVE
+from messages import build_reg_message
 from logger import (
-    log_registration, log_unregister, log_relocation_request,
-    log_superpower_request, log_other_request, log
+    log_registration, log_unregister, log, send_log
 )
 from membership import check_member
 from premium_emoji import pe
@@ -44,7 +49,6 @@ router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
 class RegStates(StatesGroup):
     choosing_type = State()
     choosing_slot_text = State()
-    waiting_slot_key = State()
     confirming_slot = State()
     waiting_other_text = State()
     waiting_superpower_text = State()
@@ -52,22 +56,33 @@ class RegStates(StatesGroup):
     waiting_unregister_name = State()
 
 
-# Словари для хранения данных между шагами
-# request_id -> dict с данными запроса
-pending_requests: dict = {}
-# confirm_id -> slot_key
-confirm_data: dict = {}
-# select_id -> slot_key
-slot_select_data: dict = {}
-# rid -> slot_key
-unregister_data: dict = {}
-
-
 def esc(text: str) -> str:
     return escape(str(text))
 
 
+_board_lock = asyncio.Lock()
+_board_revision = 0
+
+
+async def _parallel(*actions):
+    """Методы Telegram в aiogram нельзя напрямую передавать в gather."""
+    async def run(action):
+        return await action
+
+    return await asyncio.gather(*(run(action) for action in actions))
+
+
 async def update_reg_message(bot, year: int):
+    global _board_revision
+    _board_revision += 1
+    revision = _board_revision
+    async with _board_lock:
+        # Из ожидающих публикаций нужна только последняя. Данные читаются под блокировкой.
+        if revision == _board_revision:
+            await _publish(bot, get_current_year())
+
+
+async def _publish(bot, year: int):
     """Обновить или создать сообщение регистрации в теме."""
     text = build_reg_message(year)
     msg_id = get_reg_message_id()
@@ -86,6 +101,8 @@ async def update_reg_message(bot, year: int):
             if "message is not modified" in err_msg:
                 return
             log.warning(f"Не удалось отредактировать сообщение (id={msg_id}): {e}")
+            if "message to edit not found" not in err_msg.lower():
+                return
             set_reg_message_id(None)
 
     # Отправляем новое сообщение в тему
@@ -100,10 +117,6 @@ async def update_reg_message(bot, year: int):
         log.info(f"Новое сообщение отправлено в тему {TOPIC_ID}, id={sent.message_id}")
     except Exception as e:
         log.error(f"Критическая ошибка отправки сообщения: {e}")
-
-
-def _check_conquered(slot_key: str) -> bool:
-    return is_slot_conquered(slot_key)
 
 
 def _get_user_info_from_message(user) -> tuple:
@@ -126,23 +139,14 @@ async def reg_start(callback: CallbackQuery, state: FSMContext):
             show_alert=True
         )
         return
-
-    current_reg = get_user_registration(user.id)
-    if current_reg:
-        rid = str(uuid.uuid4())[:8]
-        unregister_data[rid] = current_reg["slot_key"]
-        await callback.message.edit_text(
-            f"{pe('📍')} Ты уже зарегистрирован за: "
-            f"<b>{esc(current_reg['slot_flag'])} {esc(current_reg['slot_name'])}</b>\n\n"
-            f"Хочешь сняться с текущей позиции?",
-            parse_mode="HTML",
-            reply_markup=unregister_confirm_kb(rid)
-        )
-        await callback.answer()
-        return
-
+    if not db.is_registration_open():
+        return await callback.answer("Регистрация закрыта.", show_alert=True)
+    used = db.get_user_relocations(user.id)
+    left = max(0, MAX_RELOCATIONS - used)
+    await state.clear()
     await callback.message.edit_text(
-        f"{pe('📋')} Выбери из списка ниже, за кого ты хочешь зарегистрироваться:",
+        f"{pe('📋')} Выбери позицию. Текущая сохранится до подтверждения новой.\n"
+        f"{pe('🔄')} Осталось бесплатных переходов: <b>{left}/{MAX_RELOCATIONS}</b>.",
         parse_mode="HTML",
         reply_markup=reg_type_kb()
     )
@@ -150,69 +154,74 @@ async def reg_start(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# ===================== ВЫБОР ТИПА =====================
+def _build_slot_menu(kind: str, data_year: int, choices: dict, page: int = 0, only_free: bool = False):
+    if kind == "country":
+        markup = interesting_countries_kb(data_year, choices, page=page)
+        text = (
+            f"{pe('🏳️')} Ты решил играть за <b>Страну</b>!\n\n"
+            f"Выбери интересный вариант из списка или напиши название любой страны."
+        )
+        if not choices:
+            text += f"\n\n{pe('😔')} Все интересные варианты заняты — напиши название вручную."
+    elif kind == "pmc":
+        markup = pmc_kb(data_year, choices, page=page)
+        text = (
+            f"{pe('🛡️')} ЧВК независима. Контракт со страной можно принять позже.\n\n"
+            f"Выбери из доступных вариантов или напиши название вручную."
+        )
+        if not choices:
+            text += f"\n\n{pe('😔')} К сожалению, все ЧВК заняты."
+    elif kind == "mo":
+        markup = mo_kb(data_year, choices, page=page, only_free=only_free)
+        text = (
+            f"{pe('⚔️')} Ты решил играть за <b>Министерство обороны</b>!\n\n"
+            f"{pe('✅')} — глава уже есть, можно подать заявку\n"
+            f"{pe('⛔')} — сначала нужен глава страны"
+        )
+        if not choices:
+            text += f"\n\n{pe('😔')} Подходящих свободных позиций МО сейчас нет."
+    elif kind == "vice":
+        markup = vice_kb(data_year, choices, page=page, only_free=only_free)
+        text = (
+            f"{pe('🤝')} Ты решил играть за <b>Вице-президента/Вице-лидера</b>!\n\n"
+            f"{pe('✅')} — глава уже есть, можно подать заявку\n"
+            f"{pe('⛔')} — сначала нужен глава страны"
+        )
+        if not choices:
+            text += f"\n\n{pe('😔')} Подходящих свободных позиций Вице сейчас нет."
+    else:
+        markup = terror_kb(data_year, choices, page=page)
+        text = (
+            f"{pe('💣')} Ты решил играть за <b>Террористическую организацию</b>!\n\n"
+            f"Выбери из списка или напиши название вручную."
+        )
+        if not choices:
+            text += f"\n\n{pe('😔')} Все организации заняты."
+    return text, markup
+
 
 @router.callback_query(RegStates.choosing_type, F.data == "type_country")
 async def type_country(callback: CallbackQuery, state: FSMContext):
-    year = get_current_year()
-    data_year = get_data_year(year)
-
-    interesting = get_interesting_countries(data_year)
-    free_interesting = [
-        c for c in interesting
-        if not is_slot_occupied(c["key"]) and not _check_conquered(c["key"])
-    ]
-
-    text = (
-        f"{pe('🏳️')} Ты решил играть за <b>Страну</b>!\n\n"
-        f"Могу предложить пару интересных вариантов. "
-        f"Или напиши название страны ниже.\n\n"
-        f"Перед выбором рекомендую ознакомиться с темой регистрации в нашем проекте."
-    )
-
-    if not free_interesting:
-        text += (
-            f"\n\n{pe('😔')} Все интересные варианты заняты, "
-            f"но ты можешь написать название любой другой страны."
-        )
-
-    await state.update_data(reg_type="country")
+    period = season()
+    choices = {}
+    text, markup = _build_slot_menu("country", get_data_year(period[0]), choices)
+    await state.update_data(reg_type="country", period=period, choices=choices, page=0, only_free=False)
     await state.set_state(RegStates.choosing_slot_text)
-
-    await callback.message.edit_text(
-        text,
-        parse_mode="HTML",
-        reply_markup=interesting_countries_kb(data_year, slot_select_data)
-    )
-    await callback.answer()
+    await _parallel(callback.answer(), callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=markup
+    ))
 
 
 @router.callback_query(RegStates.choosing_type, F.data == "type_pmc")
 async def type_pmc(callback: CallbackQuery, state: FSMContext):
-    year = get_current_year()
-    data_year = get_data_year(year)
-    pmcs = get_pmcs(data_year)
-    free_pmcs = [
-        p for p in pmcs
-        if not is_slot_occupied(p["key"]) and not _check_conquered(p["key"])
-    ]
-
-    text = (
-        f"{pe('🛡️')} Ты решил играть за <b>ЧВК</b>!\n\n"
-        f"Выбери из доступных вариантов или напиши название вручную."
-    )
-    if not free_pmcs:
-        text += f"\n\n{pe('😔')} К сожалению, все ЧВК заняты."
-
-    await state.update_data(reg_type="pmc")
+    period = season()
+    choices = {}
+    text, markup = _build_slot_menu("pmc", get_data_year(period[0]), choices)
+    await state.update_data(reg_type="pmc", period=period, choices=choices, page=0, only_free=False)
     await state.set_state(RegStates.choosing_slot_text)
-
-    await callback.message.edit_text(
-        text,
-        parse_mode="HTML",
-        reply_markup=pmc_kb(data_year, slot_select_data)
-    )
-    await callback.answer()
+    await _parallel(callback.answer(), callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=markup
+    ))
 
 
 @router.callback_query(RegStates.choosing_type, F.data == "type_mo_vice")
@@ -237,91 +246,94 @@ async def back_mo_vice(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "type_mo")
 async def type_mo(callback: CallbackQuery, state: FSMContext):
-    year = get_current_year()
-    data_year = get_data_year(year)
-    mo_list = get_mo(data_year)
-    free_mo = [
-        m for m in mo_list
-        if not is_slot_occupied(m["key"]) and not _check_conquered(m["key"])
-    ]
-
-    text = (
-        f"{pe('⚔️')} Ты решил играть за <b>Министерство обороны</b>!\n\n"
-        f"Выбери страну или напиши название МО вручную."
-    )
-    if not free_mo:
-        text += f"\n\n{pe('😔')} Все позиции МО заняты."
-
-    await state.update_data(reg_type="mo")
+    period = season()
+    choices = {}
+    text, markup = _build_slot_menu("mo", get_data_year(period[0]), choices)
+    await state.update_data(reg_type="mo", period=period, choices=choices, page=0, only_free=False)
     await state.set_state(RegStates.choosing_slot_text)
-
-    await callback.message.edit_text(
-        text,
-        parse_mode="HTML",
-        reply_markup=mo_kb(data_year, slot_select_data)
-    )
-    await callback.answer()
+    await _parallel(callback.answer(), callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=markup
+    ))
 
 
 @router.callback_query(F.data == "type_vice")
 async def type_vice(callback: CallbackQuery, state: FSMContext):
-    year = get_current_year()
-    data_year = get_data_year(year)
-    vice_list = get_vice(data_year)
-    free_vice = [
-        v for v in vice_list
-        if not is_slot_occupied(v["key"]) and not _check_conquered(v["key"])
-    ]
-
-    text = (
-        f"{pe('🤝')} Ты решил играть за <b>Вице-президента/Вице-лидера</b>!\n\n"
-        f"Выбери страну или напиши название вручную."
-    )
-    if not free_vice:
-        text += f"\n\n{pe('😔')} Все позиции Вице заняты."
-
-    await state.update_data(reg_type="vice")
+    period = season()
+    choices = {}
+    text, markup = _build_slot_menu("vice", get_data_year(period[0]), choices)
+    await state.update_data(reg_type="vice", period=period, choices=choices, page=0, only_free=False)
     await state.set_state(RegStates.choosing_slot_text)
-
-    await callback.message.edit_text(
-        text,
-        parse_mode="HTML",
-        reply_markup=vice_kb(data_year, slot_select_data)
-    )
-    await callback.answer()
+    await _parallel(callback.answer(), callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=markup
+    ))
 
 
 @router.callback_query(F.data == "type_terror")
 async def type_terror(callback: CallbackQuery, state: FSMContext):
-    year = get_current_year()
-    data_year = get_data_year(year)
-    terror_list = get_terror(data_year)
-    free_terror = [
-        t for t in terror_list
-        if not is_slot_occupied(t["key"]) and not _check_conquered(t["key"])
-    ]
-
-    text = (
-        f"{pe('💣')} Ты решил играть за <b>Террористическую организацию</b>!\n\n"
-        f"Выбери из списка или напиши название вручную."
-    )
-    if not free_terror:
-        text += f"\n\n{pe('😔')} Все организации заняты."
-
-    await state.update_data(reg_type="terror")
+    period = season()
+    choices = {}
+    text, markup = _build_slot_menu("terror", get_data_year(period[0]), choices)
+    await state.update_data(reg_type="terror", period=period, choices=choices, page=0, only_free=False)
     await state.set_state(RegStates.choosing_slot_text)
+    await _parallel(callback.answer(), callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=markup
+    ))
 
-    await callback.message.edit_text(
-        text,
+
+@router.callback_query(F.data.startswith("slot_page_"))
+async def slot_page(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    kind = data.get("reg_type")
+    period = data.get("period")
+    if not kind or not period or await state.get_state() != RegStates.choosing_slot_text.state:
+        return await callback.answer("Выбор устарел.", show_alert=True)
+    try:
+        page = int(callback.data.removeprefix("slot_page_"))
+    except ValueError:
+        return await callback.answer()
+    only_free = bool(data.get("only_free", False))
+    choices = {}
+    text, markup = _build_slot_menu(kind, get_data_year(period[0]), choices, page=page, only_free=only_free)
+    await state.update_data(choices=choices, page=page)
+    await _parallel(callback.answer(), callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=markup
+    ))
+
+
+@router.callback_query(F.data == "toggle_free")
+async def toggle_free(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    kind = data.get("reg_type")
+    period = data.get("period")
+    if not kind or not period or await state.get_state() != RegStates.choosing_slot_text.state:
+        return await callback.answer("Выбор устарел.", show_alert=True)
+    only_free = not bool(data.get("only_free", False))
+    choices = {}
+    text, markup = _build_slot_menu(kind, get_data_year(period[0]), choices, page=0, only_free=only_free)
+    await state.update_data(choices=choices, page=0, only_free=only_free)
+    await _parallel(callback.answer("Показаны только готовые" if only_free else "Показаны все"),
+                    callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup))
+
+
+@router.callback_query(F.data == "slot_search")
+async def slot_search(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != RegStates.choosing_slot_text.state:
+        return await callback.answer("Выбор устарел.", show_alert=True)
+    await callback.answer()
+    await callback.message.answer(
+        f"{pe('🎯')} Введи название (или часть названия) для поиска в этой категории:",
         parse_mode="HTML",
-        reply_markup=terror_kb(data_year, slot_select_data)
     )
+
+
+@router.callback_query(F.data == "slot_noop")
+async def slot_noop(callback: CallbackQuery):
     await callback.answer()
 
 
 @router.callback_query(F.data == "type_other")
 async def type_other(callback: CallbackQuery, state: FSMContext):
-    await state.update_data(reg_type="other")
+    await state.update_data(reg_type="other", period=season())
     await state.set_state(RegStates.waiting_other_text)
 
     await callback.message.edit_text(
@@ -338,16 +350,19 @@ async def type_other(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "reg_superpower")
 async def reg_superpower(callback: CallbackQuery, state: FSMContext):
+    await state.update_data(reg_type="superpower", period=season())
     await state.set_state(RegStates.waiting_superpower_text)
 
     year = get_current_year()
     data_year = get_data_year(year)
     superpowers = get_superpowers(data_year)
 
+    occupied = db.get_registrations()
+    conquered = db.get_conquered_slots()
     sp_lines = []
     for s in superpowers:
-        if not _check_conquered(s["key"]):
-            status = "🔒 Занята" if is_slot_occupied(s["key"]) else "✅ Свободна"
+        if s["key"] not in conquered:
+            status = "🔒 Занята" if s["key"] in occupied else "✅ Свободна"
             sp_lines.append(f"{s['flag']} {esc(s['name'])} — {status}")
 
     sp_list = "\n".join(sp_lines) if sp_lines else "Нет доступных сверхдержав"
@@ -362,446 +377,207 @@ async def reg_superpower(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
+def describe(req):
+    slot = req["slot"]
+    title = "Приглашение ЧВК" if req["invite"] else "Заявка на позицию"
+    text = (f"{pe('📩')} <b>{title}</b> • {req['plan']['season'][0]}\n\n"
+            f"{pe('👤')} {esc(req['full_name'])} · <code>{req['user_id']}</code>\n"
+            f"{pe('📍')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b>")
+    parent = req["plan"]["parent"]
+    if parent:
+        text += f"\n{pe('🌍')} {esc(catalog()[parent]['name'])}"
+    if req["invite"]:
+        text += "\nКонтракт сохраняет самостоятельный слот ЧВК."
+    elif req["plan"]["move"]:
+        text += f"\nПересадок использовано: {db.get_user_relocations(req['user_id'])} из {MAX_RELOCATIONS}."
+    if req["step"]:
+        text += "\nГлава страны согласен. Пересадка сверх лимита."
+    return text
 
-@router.message(RegStates.waiting_superpower_text, F.text, ~F.text.startswith("/"))
-async def handle_superpower_text(message: Message, state: FSMContext):
-    user = message.from_user
-    bot = message.bot
-    year = get_current_year()
-    data_year = get_data_year(year)
-    text = message.text.strip()
 
-    superpowers = get_superpowers(data_year)
-
-    slot = next(
-        (s for s in superpowers if s["name"].lower() == text.lower()),
-        None
-    )
-    if not slot:
-        slot = next(
-            (s for s in superpowers if text.lower() in s["name"].lower()),
-            None
-        )
-
-    if not slot:
-        sp_names = ", ".join(s["name"] for s in superpowers)
-        await message.answer(
-            f"{pe('❓')} Не нашёл сверхдержаву <b>{esc(text)}</b>.\n\n"
-            f"Доступные: {sp_names}\n\nПроверь написание.",
-            parse_mode="HTML"
-        )
-        return
-
-    if _check_conquered(slot["key"]):
-        await message.answer(
-            f"{pe('⛔')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b> недоступна.",
-            parse_mode="HTML"
-        )
-        return
-
-    if is_slot_occupied(slot["key"]):
-        await message.answer(
-            f"{pe('😔')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b> уже занята.",
-            parse_mode="HTML"
-        )
-        return
-
-    username, full_name = _get_user_info_from_message(user)
-
-    await log_superpower_request(
-        bot, user.id, username, full_name, slot["name"]
-    )
-
-    request_id = str(uuid.uuid4())[:8]
-    # ВАЖНО: сохраняем username и full_name прямо сейчас из объекта Message
-    pending_requests[request_id] = {
-        "user_id": user.id,
-        "username": username,
-        "full_name": full_name,
-        "slot_key": slot["key"],
-        "slot_name": slot["name"],
-        "slot_flag": slot.get("flag", "🏳️"),
-        "slot_type": slot.get("type", "superpower"),
-        "action": "superpower",
-        "custom_name": None,
-    }
-
-    await message.answer(
-        f"{pe('📩')} Я направил твой запрос администрации на рассмотрение. Ожидай!",
-        parse_mode="HTML"
-    )
-
+async def notify(bot, uid, text, markup=None):
     try:
-        await bot.send_message(
-            chat_id=OWNER_ID,
-            text=(
-                f"👑 <b>Запрос на сверхдержаву</b>\n\n"
-                f"Пользователь: <code>{esc(full_name)}</code> | "
-                f"@{username or 'нет'} | ID: <code>{user.id}</code>\n"
-                f"Хочет занять: <b>{esc(slot['flag'])} {esc(slot['name'])}</b>\n\n"
-                f"Разрешить?"
-            ),
-            parse_mode="HTML",
-            reply_markup=approve_deny_kb(request_id)
-        )
-    except Exception as e:
-        log.error(f"Не удалось отправить запрос владельцу: {e}")
+        await bot.send_message(uid, text, parse_mode="HTML", reply_markup=markup)
+        return True
+    except Exception as exc:
+        log.warning("Не удалось доставить уведомление %s: %s", uid, exc)
+        return False
 
+
+async def deliver(bot, rid, req):
+    ok = await notify(bot, req["approver_id"], describe(req), approve_deny_kb(rid))
+    if not ok:
+        db.pop_request(rid)
+        return "Не удалось связаться с получателем. Заявка снята, попробуй позже."
+    if req["invite"]:
+        return "Приглашение отправлено игроку ЧВК."
+    if req["plan"]["parent"] and not req["step"]:
+        return "Заявка отправлена главе страны."
+    return "Заявка передана администрации."
+
+
+async def announce(bot, req):
+    slot = req["slot"]
+    jobs = [update_reg_message(bot, get_current_year())]
+    if not req["invite"]:
+        jobs.append(log_registration(bot, req["user_id"], req["username"], req["full_name"],
+                                     slot["name"], slot["type"]))
+    await _parallel(*jobs)
+
+
+async def apply_for(event, state, slot, expected, invite=False, expected_plan=None):
+    user = event.from_user
+    if not await check_member(event.bot, user.id):
+        raise Refused("Не удалось подтвердить участие в группе.")
+    if expected != season():
+        raise Refused("Вайп или год изменился. Открой меню заново.")
+    if expected_plan and route(user.id, slot, invite) != expected_plan:
+        raise Refused("Условия изменились. Выбери позицию снова.")
+    rid, req = submit(user, slot, invite)
     await state.clear()
-
-
-# ===================== ИНОЕ ДВИЖЕНИЕ =====================
-
-@router.message(RegStates.waiting_other_text, F.text, ~F.text.startswith("/"))
-async def handle_other_text(message: Message, state: FSMContext):
-    user = message.from_user
-    bot = message.bot
-    year = get_current_year()
-    data_year = get_data_year(year)
-    text = message.text.strip()
-
-    username, full_name = _get_user_info_from_message(user)
-
-    other_list = get_other(data_year)
-    slot = next(
-        (o for o in other_list if o["name"].lower() == text.lower()),
-        None
-    )
-
-    # Частичное совпадение если точного нет
-    if not slot:
-        slot = next(
-            (o for o in other_list if text.lower() in o["name"].lower()),
-            None
-        )
-
-    if slot and _check_conquered(slot["key"]):
-        await message.answer(
-            f"{pe('⛔')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b> недоступна.",
-            parse_mode="HTML"
-        )
-        return
-
-    if slot and is_slot_occupied(slot["key"]):
-        await message.answer(
-            f"{pe('😔')} <b>{esc(slot.get('flag', '🏳️'))} {esc(slot['name'])}</b> уже занято.",
-            parse_mode="HTML"
-        )
-        return
-
-    await log_other_request(bot, user.id, username, full_name, text)
-
-    # Ключ и данные слота
-    if slot:
-        slot_key = slot["key"]
-        slot_name = slot["name"]
-        slot_flag = slot.get("flag", "🏳️")
-        slot_type = slot.get("type", "other")
-        is_custom = False
+    if rid:
+        text = await deliver(event.bot, rid, req)
+        if db.get_request(rid):
+            text = f"{esc(slot['name'])} • {text}"
+        log.info("Заявка %s → %s: %s", user.id, req["approver_id"], slot["key"])
+        publish = send_log(event.bot, describe(req) + "\n" + text)
     else:
-        # Кастомное движение — генерируем ключ
-        slot_key = f"other_custom_{uuid.uuid4().hex[:8]}"
-        slot_name = text
-        slot_flag = "🏳️"
-        slot_type = "other"
-        is_custom = True
-
-    request_id = str(uuid.uuid4())[:8]
-    # ВАЖНО: сохраняем ВСЕ данные сразу — не полагаемся на get_user_data
-    pending_requests[request_id] = {
-        "user_id": user.id,
-        "username": username,
-        "full_name": full_name,
-        "slot_key": slot_key,
-        "slot_name": slot_name,
-        "slot_flag": slot_flag,
-        "slot_type": slot_type,
-        "action": "other",
-        "custom_name": text if is_custom else None,
-        "is_custom": is_custom,
-    }
-
-    await message.answer(
-        f"{pe('📩')} Я направил твой запрос администрации на рассмотрение. Ожидай!",
-        parse_mode="HTML"
-    )
-
-    try:
-        await bot.send_message(
-            chat_id=OWNER_ID,
-            text=(
-                f"🌐 <b>Запрос на иное движение</b>\n\n"
-                f"Пользователь: <code>{esc(full_name)}</code> | "
-                f"@{username or 'нет'} | ID: <code>{user.id}</code>\n"
-                f"Хочет играть за: <b>{esc(text)}</b>\n\n"
-                f"Разрешить?"
-            ),
-            parse_mode="HTML",
-            reply_markup=approve_deny_kb(request_id)
-        )
-    except Exception as e:
-        log.error(f"Не удалось отправить запрос владельцу: {e}")
-
-    await state.clear()
+        text = f"Регистрация завершена! Твоя позиция — <b>{esc(slot['name'])}</b>."
+        publish = announce(event.bot, req)
+    markup = main_menu_kb(bool(get_user_registration(user.id)))
+    reply = f"{pe('📋')} {text}"
+    if isinstance(event, CallbackQuery):
+        await _parallel(event.answer(), event.message.edit_text(reply, reply_markup=markup), publish)
+    else:
+        await _parallel(event.answer(reply, reply_markup=markup), publish)
 
 
-# ===================== ВЫБОР СЛОТА КНОПКОЙ =====================
+async def preview(event, state, slot):
+    data = await state.get_data()
+    if data.get("period") != season() or slot["type"] != data.get("reg_type"):
+        raise Refused("Выбор устарел. Открой меню заново.")
+    uid = event.from_user.id
+    plan = route(uid, slot)
+    token = uuid.uuid4().hex[:16]
+    await state.update_data(confirm=token, slot=slot, plan=plan)
+    await state.set_state(RegStates.confirming_slot)
+
+    used = db.get_user_relocations(uid)
+    left = max(0, MAX_RELOCATIONS - used)
+    regs = db.get_registrations()
+
+    lines = [f"{pe('🎯')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b>", ""]
+    if plan["parent"]:
+        parent_slot = catalog().get(plan["parent"])
+        parent_label = f"{parent_slot['flag']} {esc(parent_slot['name'])}" if parent_slot else esc(plan["parent"])
+        ruler = regs.get(plan["parent"]) or {}
+        ruler_contact = f"@{esc(ruler['username'])}" if ruler.get("username") else esc(ruler.get("full_name") or ruler.get("user_id", "?"))
+        lines.append(f"{pe('🌍')} Страна: {parent_label}")
+        lines.append(f"{pe('👑')} Одобряет глава: {ruler_contact}")
+    if slot["type"] == "superpower":
+        lines.append(f"{pe('👑')} Сверхдержава — заявку одобряет владелец проекта.")
+    elif OWNER_ID in plan["reviewers"] and (not plan["parent"] or len(plan["reviewers"]) > 1):
+        lines.append(f"{pe('⚠️')} Требуется разрешение администрации.")
+
+    if plan["move"]:
+        lines.append(f"{pe('🔄')} Осталось бесплатных переходов: <b>{left}/{MAX_RELOCATIONS}</b>")
+        if left == 0:
+            lines.append(f"{pe('⚠️')} Лимит исчерпан — переход согласует администрация.")
+    else:
+        lines.append(f"{pe('🔄')} Бесплатные переходы: <b>{left}/{MAX_RELOCATIONS}</b> (первичная запись бесплатна)")
+
+    lines.append("")
+    if plan["reviewers"]:
+        lines.append(f"{pe('📩')} Отправить заявку?")
+    else:
+        lines.append(f"{pe('✅')} Свободна — подтвердить регистрацию?")
+
+    text = "\n".join(lines)
+    send = event.message.edit_text if isinstance(event, CallbackQuery) else event.answer
+    await send(text, parse_mode="HTML", reply_markup=confirm_kb("register", token))
+
 
 @router.callback_query(F.data.startswith("select_"))
 async def select_slot(callback: CallbackQuery, state: FSMContext):
-    select_id = callback.data[len("select_"):]
-    slot_key = slot_select_data.pop(select_id, None)
-
-    if not slot_key:
-        await callback.answer("❌ Данные устарели, попробуйте снова.", show_alert=True)
-        return
-
-    slot = find_slot_by_key(slot_key)
-    if not slot:
-        await callback.answer("❌ Слот не найден!", show_alert=True)
-        return
-
-    if _check_conquered(slot_key):
-        await callback.answer("⛔ Этот слот недоступен!", show_alert=True)
-        return
-
-    if is_slot_occupied(slot_key):
-        await callback.answer("😔 Этот слот уже занят!", show_alert=True)
-        return
-
-    confirm_id = str(uuid.uuid4())[:8]
-    confirm_data[confirm_id] = slot_key
-
-    await state.update_data(pending_slot_key=slot_key)
-
-    await callback.message.edit_text(
-        f"{pe('🎯')} Ты выбрал: <b>{esc(slot['flag'])} {esc(slot['name'])}</b>\n\n"
-        f"Ты уверен в своём выборе?",
-        parse_mode="HTML",
-        reply_markup=confirm_kb("register", confirm_id)
-    )
-    await state.set_state(RegStates.confirming_slot)
+    data = await state.get_data()
+    key = data.get("choices", {}).get(callback.data[7:])
+    slot = catalog().get(key)
+    if not slot or await state.get_state() != RegStates.choosing_slot_text.state:
+        return await callback.answer("Выбор устарел.", show_alert=True)
+    try:
+        await preview(callback, state, slot)
+    except Refused as exc:
+        return await callback.answer(str(exc), show_alert=True)
     await callback.answer()
 
 
-# ===================== ВВОД СЛОТА ТЕКСТОМ =====================
-
+@router.message(RegStates.waiting_superpower_text, F.text, ~F.text.startswith("/"))
+@router.message(RegStates.waiting_other_text, F.text, ~F.text.startswith("/"))
 @router.message(RegStates.choosing_slot_text, F.text, ~F.text.startswith("/"))
 async def handle_slot_text(message: Message, state: FSMContext):
-    user = message.from_user
-    bot = message.bot
-    year = get_current_year()
-    data_year = get_data_year(year)
-    text = message.text.strip()
-
     data = await state.get_data()
-    reg_type = data.get("reg_type", "")
-
-    all_slots = get_slots_for_year(data_year)
-
-    # Точное совпадение
-    slot = find_slot_by_name(text, data_year)
-
-    # Частичное по типу
-    if not slot:
-        slot = next(
-            (s for s in all_slots
-             if text.lower() in s["name"].lower() and s.get("type") == reg_type),
-            None
+    kind = data["reg_type"]
+    text = " ".join(message.text.split())
+    if not 1 <= len(text) <= 64:
+        return await message.answer("Введи название от 1 до 64 символов.")
+    slots = list(catalog().values())
+    options = [s for s in slots if s["type"] == kind]
+    name = text.casefold()
+    matches = [s for s in options if s["name"].casefold() == name]
+    if not matches and kind in ("mo", "vice"):
+        matches = [s for s in options if (find_parent_country(s, s["year"]) or {}).get("name", "").casefold() == name]
+    if not matches:
+        matches = [s for s in options if name in s["name"].casefold()]
+    if not matches and kind == "other" and not any(s["name"].casefold() == name for s in slots):
+        matches = [dict(key="other_custom_" + sha256(name.encode()).hexdigest()[:20],
+                        name=text, type=kind, flag="🏳️", year=get_data_year(get_current_year()))]
+    if not matches:
+        return await message.answer(
+            f"{pe('😔')} Ничего не найдено по запросу «{esc(text)}». Попробуй другое название.",
+            parse_mode="HTML",
         )
-
-    # Частичное без типа
-    if not slot:
-        slot = next(
-            (s for s in all_slots if text.lower() in s["name"].lower()),
-            None
+    if len(matches) > 1:
+        if kind in ("superpower", "other"):
+            return await message.answer("Уточни название в выбранной категории или выбери кнопку.")
+        choices = {}
+        back_cb = "back_mo_vice" if kind in ("mo", "vice") else "back_reg_type"
+        markup = _slot_buttons(
+            matches, choices, back_cb=back_cb,
+            limit=10, check_parent=kind in ("mo", "vice"), show_controls=False,
+            year=get_data_year(data["period"][0]),
         )
-
-    if not slot:
-        await message.answer(
-            f"{pe('❓')} Не нашёл <b>{esc(text)}</b> среди доступных позиций.\n"
-            f"Проверь написание или выбери из кнопок выше.",
-            parse_mode="HTML"
-        )
-        return
-
-    if _check_conquered(slot["key"]):
-        await message.answer(
-            f"{pe('⛔')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b> недоступна.",
-            parse_mode="HTML"
-        )
-        return
-
-    # Сверхдержава — на одобрение
-    if slot.get("type") == "superpower":
-        username, full_name = _get_user_info_from_message(user)
-        await state.clear()
-        await log_superpower_request(bot, user.id, username, full_name, slot["name"])
-
-        request_id = str(uuid.uuid4())[:8]
-        pending_requests[request_id] = {
-            "user_id": user.id,
-            "username": username,
-            "full_name": full_name,
-            "slot_key": slot["key"],
-            "slot_name": slot["name"],
-            "slot_flag": slot.get("flag", "🏳️"),
-            "slot_type": "superpower",
-            "action": "superpower",
-            "custom_name": None,
-            "is_custom": False,
-        }
-
-        await message.answer(
-            f"{pe('📩')} Я направил твой запрос администрации. Ожидай!",
-            parse_mode="HTML"
-        )
-        try:
-            await bot.send_message(
-                chat_id=OWNER_ID,
-                text=(
-                    f"👑 <b>Запрос на сверхдержаву</b>\n\n"
-                    f"Пользователь: <code>{esc(full_name)}</code> | "
-                    f"@{username or 'нет'} | ID: <code>{user.id}</code>\n"
-                    f"Хочет занять: <b>{esc(slot['flag'])} {esc(slot['name'])}</b>\n\n"
-                    f"Разрешить?"
-                ),
+        if not choices:
+            return await message.answer(
+                f"{pe('😔')} Все найденные позиции заняты. Попробуй другой запрос.",
                 parse_mode="HTML",
-                reply_markup=approve_deny_kb(request_id)
             )
-        except Exception as e:
-            log.error(f"Ошибка отправки запрос владельцу: {e}")
-        return
-
-    if is_slot_occupied(slot["key"]):
-        await message.answer(
-            f"{pe('😔')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b> уже занято.",
-            parse_mode="HTML"
+        await state.update_data(choices=choices)
+        return await message.answer(
+            f"{pe('🎯')} Найдено совпадений: <b>{len(matches)}</b>. Выбери нужную позицию:",
+            parse_mode="HTML",
+            reply_markup=markup,
         )
-        return
+    try:
+        if kind in ("superpower", "other"):
+            await apply_for(message, state, matches[0], data["period"])
+        else:
+            await preview(message, state, matches[0])
+    except Refused as exc:
+        await message.answer(esc(exc), reply_markup=cancel_to_main_kb())
 
-    confirm_id = str(uuid.uuid4())[:8]
-    confirm_data[confirm_id] = slot["key"]
-    await state.update_data(pending_slot_key=slot["key"])
-
-    await message.answer(
-        f"{pe('🎯')} Ты выбрал: <b>{esc(slot['flag'])} {esc(slot['name'])}</b>\n\n"
-        f"Ты уверен в своём выборе?",
-        parse_mode="HTML",
-        reply_markup=confirm_kb("register", confirm_id)
-    )
-    await state.set_state(RegStates.confirming_slot)
-
-
-# ===================== ПОДТВЕРЖДЕНИЕ РЕГИСТРАЦИИ =====================
 
 @router.callback_query(F.data.startswith("confirm_register_"))
 async def confirm_register(callback: CallbackQuery, state: FSMContext):
-    confirm_id = callback.data[len("confirm_register_"):]
-    slot_key = confirm_data.pop(confirm_id, None)
+    data = await state.get_data()
+    try:
+        if (await state.get_state() != RegStates.confirming_slot.state
+                or data.get("confirm") != callback.data.removeprefix("confirm_register_")
+                or data["plan"] != route(callback.from_user.id, data["slot"])):
+            raise Refused("Выбор устарел.")
+        await apply_for(callback, state, data["slot"], data["period"], expected_plan=data["plan"])
+    except Refused as exc:
+        await callback.answer(str(exc), show_alert=True)
 
-    if not slot_key:
-        await callback.answer("❌ Данные устарели, попробуйте снова.", show_alert=True)
-        return
-
-    user = callback.from_user
-    bot = callback.bot
-    year = get_current_year()
-
-    current_reg = get_user_registration(user.id)
-
-    slot = find_slot_by_key(slot_key)
-    if not slot:
-        await callback.answer("❌ Слот не найден!", show_alert=True)
-        return
-
-    if _check_conquered(slot_key):
-        await callback.answer("⛔ Этот слот недоступен!", show_alert=True)
-        return
-
-    if is_slot_occupied(slot_key):
-        await callback.answer("😔 Этот слот уже занят!", show_alert=True)
-        return
-
-    username, full_name = _get_user_info_from_message(user)
-
-    # Проверка лимита пересадок
-    if current_reg:
-        relocations = get_user_relocations(user.id)
-
-        if relocations >= MAX_RELOCATIONS:
-            await log_relocation_request(
-                bot, user.id, username, full_name,
-                current_reg["slot_name"], slot["name"], relocations
-            )
-
-            request_id = str(uuid.uuid4())[:8]
-            pending_requests[request_id] = {
-                "user_id": user.id,
-                "username": username,
-                "full_name": full_name,
-                "slot_key": slot_key,
-                "slot_name": slot["name"],
-                "slot_flag": slot.get("flag", "🏳️"),
-                "slot_type": slot.get("type", "country"),
-                "action": "relocation",
-                "custom_name": None,
-                "is_custom": False,
-            }
-
-            try:
-                await bot.send_message(
-                    chat_id=OWNER_ID,
-                    text=(
-                        f"⚠️ <b>Запрос на пересадку (лимит превышен)</b>\n\n"
-                        f"Пользователь: <code>{esc(full_name)}</code> | "
-                        f"@{username or 'нет'} | ID: <code>{user.id}</code>\n"
-                        f"Текущая позиция: <b>{esc(current_reg['slot_name'])}</b>\n"
-                        f"Хочет перейти на: <b>{esc(slot['name'])}</b>\n"
-                        f"Пересадок: <code>{relocations}</code>\n\nРазрешить?"
-                    ),
-                    parse_mode="HTML",
-                    reply_markup=approve_deny_kb(request_id)
-                )
-            except Exception as e:
-                log.error(f"Ошибка отправки запроса: {e}")
-
-            await callback.message.edit_text(
-                f"{pe('⚠️')} Вы превысили лимит пересадок.\n\n"
-                f"{pe('📩')} Запрос отправлен на рассмотрение. Ожидайте!",
-                parse_mode="HTML"
-            )
-            await state.clear()
-            await callback.answer()
-            return
-
-        # Снимаем со старой позиции
-        old_slot_name = current_reg["slot_name"]
-        unregister_slot(current_reg["slot_key"])
-        increment_relocations(user.id)
-        await log_unregister(bot, user.id, username, full_name, old_slot_name)
-
-    # Регистрируем
-    register_slot(
-        slot_key=slot_key,
-        user_id=user.id,
-        username=username,
-        full_name=full_name,
-        slot_info=slot
-    )
-
-    await log_registration(bot, user.id, username, full_name, slot["name"], slot["type"])
-    await update_reg_message(bot, year)
-
-    await callback.message.edit_text(
-        f"{pe('✅')} <b>Поздравляем!</b> Ты успешно зарегистрирован за:\n"
-        f"<b>{esc(slot['flag'])} {esc(slot['name'])}</b>!\n\n"
-        f"Добро пожаловать в Rise of Europe!",
-        parse_mode="HTML",
-        reply_markup=main_menu_kb(has_registration=True),
-    )
-    await state.clear()
-    await callback.answer("✅ Регистрация успешна!")
 
 
 @router.callback_query(F.data == "cancel_confirm")
@@ -862,7 +638,7 @@ async def handle_unregister_name(message: Message, state: FSMContext):
         return
 
     rid = str(uuid.uuid4())[:8]
-    unregister_data[rid] = current_reg["slot_key"]
+    await state.update_data(removal=[rid, current_reg["slot_key"], stamp(current_reg)])
     await state.set_state(RegStates.confirming_unregister)
 
     await message.answer(
@@ -879,7 +655,11 @@ async def unregister(callback: CallbackQuery, state: FSMContext):
         return
 
     rid = callback.data[len("unregister_"):]
-    slot_key = unregister_data.pop(rid, None)
+    current = get_user_registration(callback.from_user.id)
+    data = await state.get_data()
+    slot_key = current and current["slot_key"]
+    if data.get("removal") != [rid, slot_key, stamp(current)]:
+        return await callback.answer("Снятие устарело.", show_alert=True)
 
     if not slot_key:
         await callback.answer("❌ Данные устарели.", show_alert=True)
@@ -893,18 +673,15 @@ async def unregister(callback: CallbackQuery, state: FSMContext):
     removed = unregister_slot(slot_key)
 
     if removed:
-        await log_unregister(
-            bot, user.id, username, full_name,
-            removed.get("slot_name", "?")
-        )
-        increment_relocations(user.id)
-        await update_reg_message(bot, year)
-
-        await callback.message.edit_text(
-            f"{pe('✅')} Ты успешно снялся с позиции "
-            f"<b>{esc(removed.get('slot_name', '?'))}</b>.",
-            parse_mode="HTML",
-            reply_markup=main_menu_kb(has_registration=False),
+        await _parallel(
+            log_unregister(bot, user.id, username, full_name, removed.get("slot_name", "?")),
+            update_reg_message(bot, year),
+            callback.message.edit_text(
+                f"{pe('✅')} Ты успешно снялся с позиции "
+                f"<b>{esc(removed.get('slot_name', '?'))}</b>.",
+                parse_mode="HTML",
+                reply_markup=main_menu_kb(has_registration=False),
+            ),
         )
     else:
         await callback.message.edit_text(
@@ -916,147 +693,6 @@ async def unregister(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
 
-
-# ===================== ОДОБРЕНИЕ ВЛАДЕЛЬЦЕМ =====================
-
-@router.callback_query(F.data.startswith("approve_"))
-async def approve_request(callback: CallbackQuery):
-    if callback.from_user.id != OWNER_ID:
-        await callback.answer("⛔ Только для владельца!", show_alert=True)
-        return
-
-    request_id = callback.data[len("approve_"):]
-    req = pending_requests.pop(request_id, None)
-
-    if not req:
-        await callback.answer("❌ Запрос не найден или устарел", show_alert=True)
-        return
-
-    user_id = req["user_id"]
-    # ВАЖНО: берём данные из req, не из get_user_data!
-    username = req.get("username", "")
-    full_name = req.get("full_name", str(user_id))
-    slot_key = req["slot_key"]
-    action = req["action"]
-    is_custom = req.get("is_custom", False)
-    bot = callback.bot
-    year = get_current_year()
-    data_year = get_data_year(year)
-
-    # Собираем слот из данных запроса
-    if is_custom:
-        # Кастомное иное движение — слот не в базе
-        slot = {
-            "key": slot_key,
-            "name": req.get("custom_name", req.get("slot_name", "?")),
-            "type": "other",
-            "flag": "🏳️",
-            "year": data_year,
-            "superpower": False,
-        }
-    else:
-        slot = find_slot_by_key(slot_key)
-        if not slot:
-            # Попробуем восстановить из req
-            slot = {
-                "key": slot_key,
-                "name": req.get("slot_name", "?"),
-                "type": req.get("slot_type", "other"),
-                "flag": req.get("slot_flag", "🏳️"),
-                "year": data_year,
-                "superpower": req.get("slot_type") == "superpower",
-            }
-
-    # При пересадке — снимаем со старой позиции
-    if action == "relocation":
-        current_reg = get_user_registration(user_id)
-        if current_reg:
-            unregister_slot(current_reg["slot_key"])
-            increment_relocations(user_id)
-
-    # Проверяем доступность слота (кроме кастомных)
-    if not is_custom and (is_slot_occupied(slot_key) or _check_conquered(slot_key)):
-        try:
-            await bot.send_message(
-                chat_id=user_id,
-                text=f"{pe('❌')} К сожалению, этот слот уже недоступен.",
-                parse_mode="HTML"
-            )
-        except Exception:
-            pass
-        await callback.message.edit_text(
-            callback.message.text + "\n\n✅ Одобрено (слот занят — уведомление отправлено)",
-            parse_mode="HTML"
-        )
-        await callback.answer("⚠️ Слот уже занят!")
-        return
-
-    # Регистрируем
-    register_slot(
-        slot_key=slot_key,
-        user_id=user_id,
-        username=username,
-        full_name=full_name,
-        slot_info=slot
-    )
-
-    await log_registration(
-        bot, user_id, username, full_name,
-        slot["name"], slot["type"]
-    )
-    await update_reg_message(bot, year)
-
-    try:
-        await bot.send_message(
-            chat_id=user_id,
-            text=(
-                f"{pe('✅')} <b>Успешно!</b> Администрация одобрила ваш запрос!\n\n"
-                f"{pe('📍')} Вы зарегистрированы за: "
-                f"<b>{esc(slot['flag'])} {esc(slot['name'])}</b>"
-            ),
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        log.warning(f"Не удалось уведомить пользователя {user_id}: {e}")
-
-    await callback.message.edit_text(
-        callback.message.text + "\n\n✅ Одобрено",
-        parse_mode="HTML"
-    )
-    await callback.answer("✅ Одобрено!")
-
-
-# ===================== ОТКЛОНЕНИЕ ВЛАДЕЛЬЦЕМ =====================
-
-@router.callback_query(F.data.startswith("deny_"))
-async def deny_request(callback: CallbackQuery):
-    if callback.from_user.id != OWNER_ID:
-        await callback.answer("⛔ Только для владельца!", show_alert=True)
-        return
-
-    request_id = callback.data[len("deny_"):]
-    req = pending_requests.pop(request_id, None)
-    user_id = req["user_id"] if req else None
-
-    if user_id:
-        try:
-            await callback.bot.send_message(
-                chat_id=user_id,
-                text=f"{pe('❌')} <b>Отказано.</b> Администрация отклонила ваш запрос.",
-                parse_mode="HTML"
-            )
-        except Exception:
-            pass
-
-    await callback.message.edit_text(
-        callback.message.text + "\n\n❌ Отклонено",
-        parse_mode="HTML"
-    )
-    await callback.answer("❌ Отклонено!")
-
-
-# ===================== НАЗАД =====================
-
 @router.callback_query(F.data == "back_reg_type")
 async def back_reg_type(callback: CallbackQuery, state: FSMContext):
     await state.set_state(RegStates.choosing_type)
@@ -1066,3 +702,164 @@ async def back_reg_type(callback: CallbackQuery, state: FSMContext):
         reply_markup=reg_type_kb()
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith(("approve_", "deny_", "cancelreq_")))
+async def decide(callback: CallbackQuery):
+    action, rid = callback.data.split("_", 1)
+    actor = callback.from_user.id
+    action = "cancel" if action == "cancelreq" else action
+    try:
+        req = active(rid=rid).get(rid)
+        if not req or actor != req["user_id" if action == "cancel" else "approver_id"]:
+            raise Refused("Заявка устарела или предназначена другому игроку.")
+        if action == "approve":
+            participants = {req["user_id"]}
+            if req["plan"]["ruler"]:
+                participants.add(req["plan"]["ruler"][0])
+            if req["invite"]:
+                participants.add(actor)
+            members = await _parallel(*(check_member(callback.bot, uid) for uid in participants))
+            if not all(members):
+                raise Refused("Не удалось проверить участие в группе. Попробуй позже.")
+        title = describe(req)
+        next_id, req = resolve(rid, actor, action)
+    except Refused as exc:
+        return await callback.answer(str(exc), show_alert=True)
+    status = {"approve": "Одобрено", "deny": "Отклонено", "cancel": "Заявка отозвана"}[action]
+    if next_id:
+        status = await deliver(callback.bot, next_id, req)
+    recipient = req["approver_id"] if action == "cancel" else req["user_id"]
+    jobs = [
+        notify(callback.bot, recipient, f"{title}\n\n<b>{status}</b>",
+               main_menu_kb(bool(get_user_registration(recipient)))),
+        send_log(callback.bot, title + f"\n{status} · ID {actor}"),
+        callback.answer(),
+    ]
+    if action == "approve" and not next_id:
+        jobs.append(announce(callback.bot, req))
+    sent, *_ = await _parallel(*jobs)
+    if not sent:
+        status += " • Уведомление не доставлено"
+    await callback.message.edit_text(f"{title}\n\n<b>{status}</b>", reply_markup=cancel_to_main_kb())
+
+
+@router.callback_query(F.data == "admin_toggle_reg")
+async def toggle(callback: CallbackQuery):
+    if callback.from_user.id != OWNER_ID:
+        return await callback.answer("Нет доступа.")
+    db.set_registration_open(not db.is_registration_open())
+    await callback.message.edit_reply_markup(reply_markup=admin_panel_kb())
+    await callback.answer("Регистрация открыта" if db.is_registration_open() else "Регистрация закрыта")
+
+
+@router.callback_query(F.data.in_({"inbox", "admin_requests"}) | F.data.startswith("inboxpage_"))
+async def inbox(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if callback.data == "admin_requests" and uid != OWNER_ID:
+        return await callback.answer("Нет доступа.")
+    requests = list(active(viewer=uid).items())
+    page = int(callback.data[10:]) if callback.data[10:].isdigit() else 0
+    page = min(page, max(0, (len(requests)-1)//8))
+    kb = InlineKeyboardBuilder()
+    for rid, req in requests[8*page:8*page+8]:
+        prefix = "Входящая" if uid == req["approver_id"] else "Моя"
+        kb.row(btn(f"{prefix} · {req['slot_name'][:32]} · {req['full_name'][:14]}", "card_" + rid, "📩"))
+    if page:
+        kb.row(btn("Предыдущие", f"inboxpage_{page-1}"))
+    if len(requests) > (page+1)*8:
+        kb.row(btn("Следующие", f"inboxpage_{page+1}"))
+    if uid == OWNER_ID:
+        kb.row(btn("Админ-панель", "back_admin", "🔧"))
+    kb.row(btn("В меню", "back_main", "🏠"))
+    await callback.message.edit_text(f"{pe('📩')} <b>Мои заявки • {len(requests)}</b>\n"
+                                     f"Срок рассмотрения — {REQUEST_TTL_HOURS} ч.", reply_markup=kb.as_markup())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("card_"))
+async def card(callback: CallbackQuery):
+    rid = callback.data[5:]
+    req = active(rid=rid).get(rid)
+    uid = callback.from_user.id
+    if not req or uid not in (req["user_id"], req["approver_id"]):
+        return await callback.answer("Заявка недоступна.")
+    kb = InlineKeyboardBuilder()
+    if uid == req["approver_id"]:
+        kb.attach(InlineKeyboardBuilder.from_markup(approve_deny_kb(rid)))
+    if uid == req["user_id"]:
+        kb.row(btn("Отозвать", "cancelreq_" + rid, "❌"))
+    kb.row(btn("К заявкам", "inbox", "🔙"))
+    await callback.message.edit_text(describe(req), reply_markup=kb.as_markup())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "team")
+async def team(callback: CallbackQuery, state: FSMContext):
+    uid = callback.from_user.id
+    current = get_user_registration(uid)
+    if not current:
+        return await callback.answer("Сначала выбери позицию.")
+    await state.clear()
+    regs, slots = db.get_registrations(), catalog()
+    key = current["slot_key"]
+    kb = InlineKeyboardBuilder()
+    choices = {}
+    text = f"{pe('🤝')} <b>{esc(current['slot_name'])}</b>\n"
+    text += f"Самостоятельные пересадки — {db.get_user_relocations(uid)} из {MAX_RELOCATIONS}.\n"
+    if key in slots and current["slot_type"] in ("country", "superpower"):
+        for role, player in regs.items():
+            if role in slots and player["slot_type"] in ("mo", "vice"):
+                if (find_parent_country(slots[role], slots[role]["year"]) or {}).get("key") == key:
+                    text += f"\n{esc(player['slot_name'])} — {esc(player['full_name'])}"
+        contract = next((k for k, r in regs.items() if r.get("contract") == key), None)
+        if not contract:
+            text += "\n\nМожно пригласить одну зарегистрированную независимую ЧВК."
+            conquered = db.get_conquered_slots()
+            for k, r in regs.items():
+                if k in slots and r["slot_type"] == "pmc" and not r.get("contract") and k not in conquered:
+                    token = uuid.uuid4().hex[:16]
+                    choices[token] = [k, stamp(r)]
+                    kb.row(btn("Пригласить • " + r["slot_name"], "invite_" + token, "🛡️"))
+    else:
+        contract = key if current.get("contract") else None
+        if current["slot_type"] == "pmc" and not contract:
+            text += "\nНезависимая ЧВК. Приглашения появятся в заявках."
+    if contract:
+        pmc = regs[contract]
+        country = regs[pmc["contract"]]
+        text += f"\nКонтракт — {esc(pmc['slot_name'])} → {esc(country['slot_name'])}"
+        token = uuid.uuid4().hex[:16]
+        await state.update_data(end_token=token, contract=contract,
+                                parties=[stamp(pmc), stamp(country), pmc["contract"], pmc.get("contract_id")])
+        kb.row(btn("Расторгнуть контракт", "release_" + token, "🚪"))
+    await state.update_data(invites=choices, source=stamp(current), period=season())
+    kb.row(btn("В меню", "back_main", "🏠"))
+    await callback.message.edit_text(text, reply_markup=kb.as_markup())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith(("invite_", "release_")))
+async def contract_action(callback: CallbackQuery, state: FSMContext):
+    action, token = callback.data.split("_", 1)
+    data = await state.get_data()
+    uid = callback.from_user.id
+    try:
+        if action == "release" and token == data.get("end_token"):
+            other = end_contract(uid, data["contract"], data["parties"])
+            await state.clear()
+            await notify(callback.bot, other, "Контракт расторгнут. ЧВК снова независима.")
+            await update_reg_message(callback.bot, get_current_year())
+            await callback.message.edit_text("Контракт расторгнут.", reply_markup=cancel_to_main_kb())
+            return await callback.answer()
+        if action == "invite" and token in data.get("invites", {}):
+            key, target = data["invites"][token]
+            slot = catalog().get(key)
+            if slot:
+                plan = route(uid, slot, True)
+                if plan["source"] == data["source"] and plan["target"] == target:
+                    return await apply_for(callback, state, slot, data["period"], True, plan)
+        raise Refused("Состав изменился. Открой команду заново.")
+    except Refused as exc:
+        await callback.answer(str(exc), show_alert=True)
+

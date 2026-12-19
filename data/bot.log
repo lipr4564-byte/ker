@@ -4373,3 +4373,130 @@
 2026-06-21 10:15:22,355 [INFO] Update id=200746224 is not handled. Duration 1 ms by bot id=8813857960
 2026-06-21 10:15:22,977 [INFO] Update id=200746225 is not handled. Duration 2 ms by bot id=8813857960
 2026-06-21 10:15:26,367 [INFO] Update id=200746226 is not handled. Duration 1 ms by bot id=8813857960
+2026-12-19 18:38:53,784 [INFO] Загружено 141 слотов для 1914 года
+2026-12-19 18:38:53,789 [INFO] Загружено 188 слотов для 2026 года
+2026-12-19 18:40:12,502 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:40:13,631 [INFO] Update id=1 is handled. Duration 16 ms by bot id=100
+2026-12-19 18:40:13,651 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:40:13,708 [INFO] Update id=1 is handled. Duration 47 ms by bot id=100
+2026-12-19 18:40:13,738 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:40:13,785 [INFO] Заявка 2 → 1: 1936_mo_мо_третьего_рейха
+2026-12-19 18:40:13,788 [INFO] Update id=1 is handled. Duration 47 ms by bot id=100
+2026-12-19 18:40:13,833 [INFO] Update id=1 is handled. Duration 47 ms by bot id=100
+2026-12-19 18:40:13,883 [INFO] Update id=1 is handled. Duration 47 ms by bot id=100
+2026-12-19 18:40:13,974 [INFO] Update id=1 is handled. Duration 94 ms by bot id=100
+2026-12-19 18:40:14,049 [INFO] Update id=1 is handled. Duration 63 ms by bot id=100
+2026-12-19 18:40:14,128 [INFO] Заявка 1 → 3: 1936_pmc_сс_schutzstaffel
+2026-12-19 18:40:14,130 [INFO] Update id=1 is handled. Duration 77 ms by bot id=100
+2026-12-19 18:40:14,466 [INFO] Update id=1 is handled. Duration 344 ms by bot id=100
+2026-12-19 18:40:14,471 [WARNING] Executing <Task pending name='Task-4' coro=<IsolatedAsyncioTestCase._asyncioLoopRunner() running at C:\Users\arc\AppData\Local\Programs\Python\Python310\lib\unittest\async_case.py:101> wait_for=<Future pending cb=[_chain_future.<locals>._call_check_cancel() at C:\Users\arc\AppData\Local\Programs\Python\Python310\lib\asyncio\futures.py:384, Task.task_wakeup()] created at C:\Users\arc\AppData\Local\Programs\Python\Python310\lib\asyncio\base_events.py:429> created at C:\Users\arc\AppData\Local\Programs\Python\Python310\lib\unittest\async_case.py:117> took 0.297 seconds
+2026-12-19 18:40:14,533 [INFO] Update id=1 is handled. Duration 61 ms by bot id=100
+2026-12-19 18:40:14,617 [INFO] Update id=1 is handled. Duration 77 ms by bot id=100
+2026-12-19 18:40:28,588 [INFO] Загружено 141 слотов для 1914 года
+2026-12-19 18:40:28,592 [INFO] Загружено 144 слотов для 1920 года
+2026-12-19 18:40:28,596 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:40:28,600 [INFO] Загружено 180 слотов для 1939 года
+2026-12-19 18:40:28,604 [INFO] Загружено 147 слотов для 1950 года
+2026-12-19 18:40:28,607 [INFO] Загружено 148 слотов для 1962 года
+2026-12-19 18:40:28,610 [INFO] Загружено 160 слотов для 1979 года
+2026-12-19 18:40:28,614 [INFO] Загружено 180 слотов для 1991 года
+2026-12-19 18:40:28,617 [INFO] Загружено 163 слотов для 2001 года
+2026-12-19 18:40:28,621 [INFO] Загружено 169 слотов для 2008 года
+2026-12-19 18:40:28,624 [INFO] Загружено 200 слотов для 2014 года
+2026-12-19 18:40:28,628 [INFO] Загружено 187 слотов для 2022 года
+2026-12-19 18:40:28,632 [INFO] Загружено 208 слотов для 2025 года
+2026-12-19 18:40:28,635 [INFO] Загружено 188 слотов для 2026 года
+2026-12-19 18:40:37,105 [INFO] Загружено 141 слотов для 1914 года
+2026-12-19 18:40:37,110 [INFO] Загружено 141 слотов для 1914 года
+2026-12-19 18:40:37,114 [INFO] Загружено 144 слотов для 1920 года
+2026-12-19 18:40:37,118 [INFO] Загружено 144 слотов для 1920 года
+2026-12-19 18:40:37,122 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:40:37,126 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:40:37,131 [INFO] Загружено 180 слотов для 1939 года
+2026-12-19 18:40:37,134 [INFO] Загружено 180 слотов для 1939 года
+2026-12-19 18:40:37,139 [INFO] Загружено 147 слотов для 1950 года
+2026-12-19 18:40:37,143 [INFO] Загружено 147 слотов для 1950 года
+2026-12-19 18:40:37,147 [INFO] Загружено 148 слотов для 1962 года
+2026-12-19 18:40:37,151 [INFO] Загружено 148 слотов для 1962 года
+2026-12-19 18:40:37,155 [INFO] Загружено 160 слотов для 1979 года
+2026-12-19 18:40:37,159 [INFO] Загружено 160 слотов для 1979 года
+2026-12-19 18:40:37,163 [INFO] Загружено 180 слотов для 1991 года
+2026-12-19 18:40:37,167 [INFO] Загружено 180 слотов для 1991 года
+2026-12-19 18:40:37,172 [INFO] Загружено 163 слотов для 2001 года
+2026-12-19 18:40:37,176 [INFO] Загружено 163 слотов для 2001 года
+2026-12-19 18:40:37,180 [INFO] Загружено 169 слотов для 2008 года
+2026-12-19 18:40:37,184 [INFO] Загружено 169 слотов для 2008 года
+2026-12-19 18:40:37,188 [INFO] Загружено 200 слотов для 2014 года
+2026-12-19 18:40:37,192 [INFO] Загружено 200 слотов для 2014 года
+2026-12-19 18:40:37,197 [INFO] Загружено 187 слотов для 2022 года
+2026-12-19 18:40:37,202 [INFO] Загружено 187 слотов для 2022 года
+2026-12-19 18:40:37,207 [INFO] Загружено 208 слотов для 2025 года
+2026-12-19 18:40:37,210 [INFO] Загружено 208 слотов для 2025 года
+2026-12-19 18:40:37,217 [INFO] Загружено 188 слотов для 2026 года
+2026-12-19 18:40:37,220 [INFO] Загружено 188 слотов для 2026 года
+2026-12-19 18:41:57,011 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:41:58,099 [INFO] Update id=1 is handled. Duration 16 ms by bot id=100
+2026-12-19 18:41:58,120 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:41:58,149 [INFO] Update id=1 is handled. Duration 16 ms by bot id=100
+2026-12-19 18:41:58,185 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:41:58,256 [INFO] Заявка 2 → 1: 1936_mo_мо_третьего_рейха
+2026-12-19 18:41:58,262 [INFO] Update id=1 is handled. Duration 79 ms by bot id=100
+2026-12-19 18:41:58,305 [INFO] Update id=1 is handled. Duration 45 ms by bot id=100
+2026-12-19 18:41:58,352 [INFO] Update id=1 is handled. Duration 32 ms by bot id=100
+2026-12-19 18:41:58,426 [INFO] Update id=1 is handled. Duration 77 ms by bot id=100
+2026-12-19 18:41:58,510 [INFO] Update id=1 is handled. Duration 79 ms by bot id=100
+2026-12-19 18:41:58,570 [INFO] Заявка 1 → 3: 1936_pmc_сс_schutzstaffel
+2026-12-19 18:41:58,576 [INFO] Update id=1 is handled. Duration 61 ms by bot id=100
+2026-12-19 18:41:58,639 [INFO] Update id=1 is handled. Duration 63 ms by bot id=100
+2026-12-19 18:41:58,688 [INFO] Update id=1 is handled. Duration 45 ms by bot id=100
+2026-12-19 18:41:58,751 [INFO] Update id=1 is handled. Duration 63 ms by bot id=100
+2026-12-19 18:44:02,556 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:44:03,618 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:44:03,636 [INFO] Update id=1 is handled. Duration 16 ms by bot id=100
+2026-12-19 18:44:03,663 [INFO] Update id=1 is handled. Duration 14 ms by bot id=100
+2026-12-19 18:44:03,691 [INFO] Update id=1 is handled. Duration 14 ms by bot id=100
+2026-12-19 18:44:03,762 [INFO] Заявка 2 → 1: 1936_mo_мо_третьего_рейха
+2026-12-19 18:44:03,768 [INFO] Update id=1 is handled. Duration 79 ms by bot id=100
+2026-12-19 18:44:03,811 [INFO] Update id=1 is handled. Duration 45 ms by bot id=100
+2026-12-19 18:44:03,854 [INFO] Update id=1 is handled. Duration 47 ms by bot id=100
+2026-12-19 18:44:03,994 [WARNING] Executing <Task pending name='Task-21' coro=<IsolatedAsyncioTestCase._asyncioLoopRunner() running at C:\Users\arc\AppData\Local\Programs\Python\Python310\lib\unittest\async_case.py:101> wait_for=<_GatheringFuture pending cb=[Task.task_wakeup()] created at C:\Users\arc\AppData\Local\Programs\Python\Python310\lib\asyncio\tasks.py:665> created at C:\Users\arc\AppData\Local\Programs\Python\Python310\lib\unittest\async_case.py:117> took 0.109 seconds
+2026-12-19 18:44:03,996 [INFO] Update id=1 is handled. Duration 141 ms by bot id=100
+2026-12-19 18:44:04,068 [INFO] Update id=1 is handled. Duration 61 ms by bot id=100
+2026-12-19 18:44:04,203 [INFO] Заявка 1 → 3: 1936_pmc_сс_schutzstaffel
+2026-12-19 18:44:04,209 [INFO] Update id=1 is handled. Duration 141 ms by bot id=100
+2026-12-19 18:44:04,269 [INFO] Update id=1 is handled. Duration 63 ms by bot id=100
+2026-12-19 18:44:04,316 [INFO] Update id=1 is handled. Duration 45 ms by bot id=100
+2026-12-19 18:44:04,425 [INFO] Update id=1 is handled. Duration 110 ms by bot id=100
+2026-12-19 18:46:39,936 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:46:41,674 [INFO] Update id=1 is handled. Duration 47 ms by bot id=100
+2026-12-19 18:46:41,708 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:46:41,765 [INFO] Update id=1 is handled. Duration 63 ms by bot id=100
+2026-12-19 18:46:41,835 [INFO] Update id=1 is handled. Duration 61 ms by bot id=100
+2026-12-19 18:46:41,932 [INFO] Заявка 2 → 1: 1936_mo_мо_третьего_рейха
+2026-12-19 18:46:41,942 [INFO] Update id=1 is handled. Duration 92 ms by bot id=100
+2026-12-19 18:46:42,020 [INFO] Update id=1 is handled. Duration 79 ms by bot id=100
+2026-12-19 18:46:42,108 [INFO] Update id=1 is handled. Duration 92 ms by bot id=100
+2026-12-19 18:46:42,257 [INFO] Update id=1 is handled. Duration 141 ms by bot id=100
+2026-12-19 18:46:42,405 [INFO] Update id=1 is handled. Duration 125 ms by bot id=100
+2026-12-19 18:46:42,496 [INFO] Заявка 1 → 3: 1936_pmc_сс_schutzstaffel
+2026-12-19 18:46:42,505 [INFO] Update id=1 is handled. Duration 94 ms by bot id=100
+2026-12-19 18:46:42,596 [INFO] Update id=1 is handled. Duration 94 ms by bot id=100
+2026-12-19 18:46:42,669 [INFO] Update id=1 is handled. Duration 77 ms by bot id=100
+2026-12-19 18:46:42,783 [INFO] Update id=1 is handled. Duration 108 ms by bot id=100
+2026-12-19 18:55:17,420 [INFO] Загружено 180 слотов для 1939 года
+2026-12-19 18:55:21,901 [INFO] Загружено 182 слотов для 1936 года
+2026-12-19 18:55:22,934 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:55:22,962 [INFO] Update id=1 is handled. Duration 32 ms by bot id=100
+2026-12-19 18:55:22,998 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:55:23,040 [INFO] Update id=1 is handled. Duration 30 ms by bot id=100
+2026-12-19 18:55:23,124 [INFO] Заявка 2 → 1: 1936_mo_мо_третьего_рейха
+2026-12-19 18:55:23,131 [INFO] Update id=1 is handled. Duration 77 ms by bot id=100
+2026-12-19 18:55:23,182 [INFO] Update id=1 is handled. Duration 61 ms by bot id=100
+2026-12-19 18:55:23,254 [INFO] Update id=1 is handled. Duration 63 ms by bot id=100
+2026-12-19 18:55:23,367 [INFO] Update id=1 is handled. Duration 108 ms by bot id=100
+2026-12-19 18:55:23,485 [INFO] Update id=1 is handled. Duration 108 ms by bot id=100
+2026-12-19 18:55:23,555 [INFO] Заявка 1 → 3: 1936_pmc_сс_schutzstaffel
+2026-12-19 18:55:23,561 [INFO] Update id=1 is handled. Duration 78 ms by bot id=100
+2026-12-19 18:55:23,663 [INFO] Update id=1 is handled. Duration 94 ms by bot id=100
+2026-12-19 18:55:23,719 [INFO] Update id=1 is handled. Duration 63 ms by bot id=100
+2026-12-19 18:55:23,815 [INFO] Update id=1 is handled. Duration 92 ms by bot id=100

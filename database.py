@@ -4,29 +4,27 @@
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List
-from config import DB_FILE, USERS_FILE, DEFAULT_YEAR, CONQUERED_FILE, WIPE_FILE
+from config import (
+    DB_FILE,
+    USERS_FILE,
+    DEFAULT_YEAR,
+    CONQUERED_FILE,
+    WIPE_FILE,
+    REQUESTS_FILE,
+    REQUEST_TTL_HOURS,
+)
 
 
 def _load(path: str) -> dict:
     if not os.path.exists(path):
         return {}
-    try:
-        # errors="replace" спасает от падений из-за битых символов в utf-8
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, UnicodeDecodeError, Exception) as e:
-        print(f"[ERROR] Ошибка чтения {path}: {e}. Файл повреждён.")
-        # Создаем резервную копию битого файла, чтобы бот не падал и данные не пропали бесследно
-        if os.path.exists(path):
-            try:
-                corrupted_backup = f"{path}.corrupted_{int(datetime.now().timestamp())}"
-                os.rename(path, corrupted_backup)
-                print(f"[INFO] Повреждённый файл переименован в: {corrupted_backup}")
-            except Exception:
-                pass
-        return {}
+    with open(path, encoding="utf-8-sig") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Ожидался JSON-объект в {path}")
+    return data
 
 
 def _save(path: str, data: dict):
@@ -51,6 +49,7 @@ def _save(path: str, data: dict):
                 os.remove(tmp_path)
             except Exception:
                 pass
+        raise
 
 
 # ===================== БАЗА РЕГИСТРАЦИЙ =====================
@@ -67,6 +66,10 @@ def get_db() -> dict:
         db["reg_open"] = True
     if "bot_status" not in db:
         db["bot_status"] = "on"  # on - работает, off - техобслуживание
+    if "banned_users" not in db or not isinstance(db["banned_users"], list):
+        db["banned_users"] = []
+    if isinstance(db.get("banned"), list):
+        db["banned_users"].extend(db.pop("banned"))
     return db
 
 
@@ -80,6 +83,9 @@ def get_current_year() -> int:
 
 def set_year(year: int):
     db = get_db()
+    if db["year"] != year:
+        db["epoch"] = db.get("epoch", 0) + 1
+        clear_requests()
     db["year"] = year
     save_db(db)
 
@@ -95,12 +101,12 @@ def set_reg_message_id(msg_id: Optional[int]):
 
 
 def is_registration_open() -> bool:
-    return get_db().get("reg_open", True)
+    return bool(get_db().get("reg_open", True))
 
 
 def set_registration_open(state: bool):
     db = get_db()
-    db["reg_open"] = state
+    db["reg_open"] = bool(state)
     save_db(db)
 
 
@@ -121,7 +127,8 @@ def register_slot(
     user_id: int,
     username: str,
     full_name: str,
-    slot_info: dict
+    slot_info: dict,
+    *, count_move=False,
 ):
     db = get_db()
 
@@ -133,6 +140,12 @@ def register_slot(
         if not full_name:
             full_name = user_data.get("full_name", str(user_id))
 
+    if slot_key in db["registrations"] or is_slot_conquered(slot_key):
+        raise ValueError("Позиция уже недоступна.")
+    for key, reg in list(db["registrations"].items()):
+        if reg["user_id"] == user_id:
+            _release(db, key)
+    db.setdefault("last_slot", {})[str(user_id)] = slot_key
     db["registrations"][slot_key] = {
         "user_id": user_id,
         "username": username,
@@ -141,10 +154,12 @@ def register_slot(
         "slot_type": slot_info.get("type", "other"),
         "slot_flag": slot_info.get("flag", "🏳️"),
         "slot_year": slot_info.get("year"),
-        "registered_at": datetime.now().isoformat()
+        "registered_at": datetime.now().isoformat(),
     }
     save_db(db)
     _update_user_in_db(user_id, username, full_name)
+    if count_move:
+        increment_relocations(user_id)
 
 
 def _update_user_in_db(user_id: int, username: str, full_name: str):
@@ -171,9 +186,21 @@ def _update_user_in_db(user_id: int, username: str, full_name: str):
     _save(USERS_FILE, users_db)
 
 
+def _release(db, key):
+    regs = db["registrations"]
+    removed = regs.pop(key, None)
+    if removed:
+        db.setdefault("last_slot", {})[str(removed["user_id"])] = key
+        for other in regs.values():
+            if other.get("contract") == key:
+                other.pop("contract")
+                other.pop("contract_id", None)
+    return removed
+
+
 def unregister_slot(slot_key: str) -> Optional[dict]:
     db = get_db()
-    removed = db["registrations"].pop(slot_key, None)
+    removed = _release(db, slot_key)
     save_db(db)
     return removed
 
@@ -190,8 +217,11 @@ def wipe_all_registrations() -> int:
     db = get_db()
     count = len(db["registrations"])
     db["registrations"] = {}
-    db["reg_message_id"] = None
+    db["last_slot"] = {}
+    db["request_after"] = {}
+    db["epoch"] = db.get("epoch", 0) + 1
     save_db(db)
+    clear_requests()
 
     users_db = _load(USERS_FILE)
     for uid in users_db:
@@ -228,6 +258,45 @@ def set_bot_status(status: str):
     save_db(db)
 
 
+# ===================== БАНЫ =====================
+
+def is_user_banned(user_id: int, *, data=None) -> bool:
+    """Проверить, заблокирован ли пользователь."""
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    banned = (get_db() if data is None else data).get("banned_users", [])
+    return any(int(x) == uid for x in banned if str(x).lstrip("-").isdigit())
+
+
+def ban_user(user_id: int):
+    """Заблокировать пользователя."""
+    uid = int(user_id)
+    db = get_db()
+    banned = {int(x) for x in db.get("banned_users", []) if str(x).lstrip("-").isdigit()}
+    banned.add(uid)
+    db["banned_users"] = sorted(banned)
+    save_db(db)
+
+
+def unban_user(user_id: int):
+    """Разблокировать пользователя."""
+    uid = int(user_id)
+    db = get_db()
+    banned = {int(x) for x in db.get("banned_users", []) if str(x).lstrip("-").isdigit()}
+    if uid in banned:
+        banned.remove(uid)
+        db["banned_users"] = sorted(banned)
+        save_db(db)
+
+
+def get_banned_users() -> List[int]:
+    """Вернуть список ID заблокированных пользователей."""
+    banned = get_db().get("banned_users", [])
+    return sorted({int(x) for x in banned if str(x).lstrip("-").isdigit()})
+
+
 # ===================== ЗАВОЁВАННЫЕ СЛОТЫ =====================
 
 def _load_conquered() -> dict:
@@ -244,7 +313,7 @@ def conquer_slot(slot_key: str, slot_name: str, slot_flag: str, reason: str = ""
         "slot_name": slot_name,
         "slot_flag": slot_flag,
         "reason": reason,
-        "conquered_at": datetime.now().isoformat()
+        "conquered_at": datetime.now().isoformat(),
     }
     _save_conquered(data)
 
@@ -258,6 +327,14 @@ def unconquer_slot(slot_key: str) -> bool:
     return False
 
 
+def clear_conquered_slots() -> int:
+    """Очистить все завоёванные слоты и вернуть их количество."""
+    data = _load_conquered()
+    count = len(data)
+    _save_conquered({})
+    return count
+
+
 def is_slot_conquered(slot_key: str) -> bool:
     return slot_key in _load_conquered()
 
@@ -269,9 +346,12 @@ def get_conquered_slots() -> dict:
 def find_conquered_by_name(name: str) -> Optional[tuple]:
     data = _load_conquered()
     name_lower = name.strip().lower()
+    # Сначала точное совпадение
     for slot_key, info in data.items():
         if info.get("slot_name", "").lower() == name_lower:
             return (slot_key, info)
+    # Затем частичное
+    for slot_key, info in data.items():
         if name_lower in info.get("slot_name", "").lower():
             return (slot_key, info)
     return None
@@ -380,16 +460,38 @@ def get_user_relocations(user_id: int) -> int:
     return data.get("relocations", 0) if data else 0
 
 
-def increment_relocations(user_id: int):
+def set_user_relocations(user_id: int, count: int):
+    """Установить счётчик пересадок пользователя."""
     db = get_users_db()
     uid = str(user_id)
+    safe_count = max(0, int(count))
+    now = datetime.now().isoformat()
     if uid not in db:
         db[uid] = {
             "user_id": user_id,
             "username": "",
             "full_name": str(user_id),
-            "first_seen": datetime.now().isoformat(),
-            "last_seen": datetime.now().isoformat(),
+            "first_seen": now,
+            "last_seen": now,
+            "relocations": safe_count,
+        }
+    else:
+        db[uid]["relocations"] = safe_count
+        db[uid]["last_seen"] = now
+    _save(USERS_FILE, db)
+
+
+def increment_relocations(user_id: int):
+    db = get_users_db()
+    uid = str(user_id)
+    now = datetime.now().isoformat()
+    if uid not in db:
+        db[uid] = {
+            "user_id": user_id,
+            "username": "",
+            "full_name": str(user_id),
+            "first_seen": now,
+            "last_seen": now,
             "relocations": 1,
         }
     else:
@@ -408,3 +510,99 @@ def get_user_by_username(username: str) -> Optional[dict]:
         if data.get("username", "").lower() == uname:
             return data
     return None
+
+
+# ===================== ПЕРСИСТЕНТНЫЕ ЗАЯВКИ =====================
+
+def _load_requests() -> dict:
+    return _load(REQUESTS_FILE)
+
+
+def _save_requests(data: dict):
+    _save(REQUESTS_FILE, data)
+
+
+def create_request(request_id: str, data: dict) -> dict:
+    """Создать/обновить заявку в REQUESTS_FILE."""
+    requests = _load_requests()
+    record = dict(data)
+    if not record.get("created_at"):
+        record["created_at"] = datetime.now(timezone.utc).isoformat()
+    requests[str(request_id)] = record
+    _save_requests(requests)
+    return dict(record)
+
+
+def get_request(request_id: str) -> Optional[dict]:
+    """Получить заявку по ID без удаления."""
+    req = _load_requests().get(str(request_id))
+    return dict(req) if isinstance(req, dict) else None
+
+
+def pop_request(request_id: str) -> Optional[dict]:
+    """Извлечь и удалить заявку по ID."""
+    requests = _load_requests()
+    req = requests.pop(str(request_id), None)
+    if req is not None:
+        _save_requests(requests)
+    return dict(req) if isinstance(req, dict) else None
+
+
+def get_pending_requests(approver_id: Optional[int] = None) -> dict:
+    """Получить все ожидающие заявки (или отфильтрованные по approver_id)."""
+    requests = _load_requests()
+    if approver_id is None:
+        return dict(requests)
+    return {
+        req_id: req
+        for req_id, req in requests.items()
+        if isinstance(req, dict) and req.get("approver_id") == approver_id
+    }
+
+
+def clear_requests() -> int:
+    """Удалить все заявки и вернуть их количество."""
+    requests = _load_requests()
+    count = len(requests)
+    _save_requests({})
+    return count
+
+
+def cleanup_expired_requests(ttl_hours: int = REQUEST_TTL_HOURS) -> int:
+    return prune_requests(ttl_hours)[1]
+
+
+def prune_requests(ttl_hours: int = REQUEST_TTL_HOURS, *, valid=None):
+    """Фильтруем очередь за одно чтение и максимум одну запись."""
+    requests = _load_requests()
+    if not requests:
+        return {}, 0
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=ttl_hours)
+    kept = {}
+    removed = 0
+
+    for req_id, req in requests.items():
+        if not isinstance(req, dict):
+            removed += 1
+            continue
+        created_raw = req.get("created_at")
+        if not created_raw:
+            removed += 1
+            continue
+        try:
+            created_at = datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            removed += 1
+            continue
+        if created_at <= cutoff or (valid is not None and not valid(req_id, req)):
+            removed += 1
+        else:
+            kept[req_id] = req
+
+    if removed:
+        _save_requests(kept)
+    return kept, removed

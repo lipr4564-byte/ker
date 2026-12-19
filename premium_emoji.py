@@ -4,6 +4,12 @@ Premium-эмодзи для сообщений и кнопок
 
 from aiogram.types import InlineKeyboardButton
 
+_MODEL_FIELDS = getattr(InlineKeyboardButton, "model_fields", None) or getattr(
+    InlineKeyboardButton, "__fields__", {}
+)
+_SUPPORTS_ICON_CUSTOM_EMOJI = "icon_custom_emoji_id" in _MODEL_FIELDS
+_SUPPORTS_STYLE = "style" in _MODEL_FIELDS
+
 
 def ce(emoji_id: str, fallback: str = "⬜") -> str:
     return f'<tg-emoji emoji-id="{emoji_id}">{fallback}</tg-emoji>'
@@ -57,10 +63,20 @@ def pe(emoji: str) -> str:
     return emoji
 
 
-def btn(text: str, callback_data: str, emoji: str = None) -> InlineKeyboardButton:
-    """Кнопка с premium-эмодзи через icon_custom_emoji_id"""
+def btn(text: str, callback_data: str, emoji: str = None, style: str = None) -> InlineKeyboardButton:
+    """
+    Кнопка с premium-эмодзи (icon_custom_emoji_id) и опциональным цветом (style).
+    Возможные style: 'primary', 'success', 'danger'.
+    Если установленная версия aiogram не поддерживает эти поля — корректно откатывается.
+    """
     kwargs = {"text": text, "callback_data": callback_data}
     emoji_id = EMOJI_MAP.get(emoji) if emoji else None
-    if emoji_id:
+    if emoji_id and _SUPPORTS_ICON_CUSTOM_EMOJI:
         kwargs["icon_custom_emoji_id"] = emoji_id
+    elif emoji and not text.startswith(emoji):
+        kwargs["text"] = f"{emoji} {text}"
+
+    if style and _SUPPORTS_STYLE:
+        kwargs["style"] = style
+
     return InlineKeyboardButton(**kwargs)

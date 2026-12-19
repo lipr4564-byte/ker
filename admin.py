@@ -5,6 +5,7 @@
 import asyncio
 import os
 import uuid
+from collections import deque
 from datetime import datetime
 from html import escape
 
@@ -15,7 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.enums import ChatType
 
-from config import OWNER_ID, GROUP_ID, DATA_YEARS
+from config import OWNER_ID, GROUP_ID, DATA_YEARS, DATA_FILE, LOG_FILE
 from database import (
     get_current_year, set_year, get_all_users,
     get_registrations, unregister_slot, unregister_user,
@@ -25,7 +26,7 @@ from database import (
     get_reg_message_id, set_reg_message_id,
     increment_relocations, wipe_all_registrations,
     get_user_data, register_slot, get_users_db, save_users_db,
-    get_db, save_db, get_bot_status, set_bot_status
+    ban_user, unban_user, is_user_banned, get_db, save_db, get_bot_status, set_bot_status
 )
 from data_loader import (
     find_slot_by_key, get_data_year, reload_caches,
@@ -666,10 +667,9 @@ async def handle_manual_reg_slot(message: Message, state: FSMContext):
     username = data["manual_username"]
     full_name = data["manual_full_name"]
 
-    # Снимаем, если уже зарегистрирован
-    current = get_user_registration(user_id)
-    if current:
-        unregister_slot(current["slot_key"])
+    if slot["key"] in get_registrations() or is_slot_conquered(slot["key"]) or is_user_banned(user_id):
+        await message.answer("Позиция недоступна или игрок заблокирован.")
+        return
 
     register_slot(
         slot_key=slot["key"],
@@ -765,7 +765,7 @@ async def handle_user_manage_id(message: Message, state: FSMContext):
         ]
     )
 
-    await message.answer(
+    card = await message.answer(
         f"{pe('👤')} <b>Информация о пользователе</b>\n\n"
         f"ID: <code>{user_id}</code>\n"
         f"Имя: {esc(full_name)}\n"
@@ -775,7 +775,8 @@ async def handle_user_manage_id(message: Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=keyboard
     )
-    await state.clear()
+    await state.set_state(None)
+    await state.update_data(card_id=card.message_id)
 
 
 @router.callback_query(F.data == "manage_set_relo")
@@ -786,7 +787,7 @@ async def manage_set_relo(callback: CallbackQuery, state: FSMContext):
 
     data = await state.get_data()
     user_id = data.get("manage_user_id")
-    if not user_id:
+    if not user_id or data.get("card_id") != callback.message.message_id:
         await callback.answer("❌ Ошибка: пользователь не выбран", show_alert=True)
         return
 
@@ -838,16 +839,11 @@ async def manage_ban(callback: CallbackQuery, state: FSMContext):
 
     data = await state.get_data()
     user_id = data.get("manage_user_id")
-    if not user_id:
+    if not user_id or data.get("card_id") != callback.message.message_id:
         await callback.answer("❌ Ошибка", show_alert=True)
         return
 
-    db = get_db()
-    if "banned" not in db:
-        db["banned"] = []
-    if user_id not in db["banned"]:
-        db["banned"].append(user_id)
-    save_db(db)
+    ban_user(user_id)
 
     await callback.message.answer(
         f"🚫 Пользователь <code>{user_id}</code> забанен (не сможет регистрироваться).",
@@ -865,14 +861,11 @@ async def manage_unban(callback: CallbackQuery, state: FSMContext):
 
     data = await state.get_data()
     user_id = data.get("manage_user_id")
-    if not user_id:
+    if not user_id or data.get("card_id") != callback.message.message_id:
         await callback.answer("❌ Ошибка", show_alert=True)
         return
 
-    db = get_db()
-    if "banned" in db and user_id in db["banned"]:
-        db["banned"].remove(user_id)
-        save_db(db)
+    unban_user(user_id)
 
     await callback.message.answer(
         f"🔓 Пользователь <code>{user_id}</code> разбанен.",
@@ -890,7 +883,7 @@ async def manage_unreg(callback: CallbackQuery, state: FSMContext):
 
     data = await state.get_data()
     user_id = data.get("manage_user_id")
-    if not user_id:
+    if not user_id or data.get("card_id") != callback.message.message_id:
         await callback.answer("❌ Ошибка", show_alert=True)
         return
 
@@ -979,6 +972,9 @@ async def create_slot_flag(message: Message, state: FSMContext):
     if not is_owner(message.from_user.id):
         return
 
+    if not message.text:
+        return await message.answer("Отправь флаг текстом (эмодзи).", reply_markup=back_to_admin_kb())
+
     flag = message.text.strip()
     data = await state.get_data()
     slot_type = data.get("create_slot_type", "other")
@@ -986,10 +982,22 @@ async def create_slot_flag(message: Message, state: FSMContext):
     year = get_current_year()
     data_year = get_data_year(year)
 
-    key = f"custom_{uuid.uuid4().hex[:8]}"
+    if (not name or len(name) > 64 or not flag or len(flag) > 16
+            or any(c in name + flag for c in "|\r\n<>")
+            or any(s["name"].casefold() == name.casefold() for s in get_slots_for_year(data_year))):
+        return await message.answer("Проверь название и флаг. Позиция должна быть уникальной.", reply_markup=back_to_admin_kb())
 
-    with open("data/countries.txt", "a", encoding="utf-8") as f:
-        f.write(f"\n{data_year}|{slot_type}|{flag}|{name}|нет")
+    is_superpower = "да" if slot_type == "superpower" else "нет"
+    needs_nl = False
+    if os.path.exists(DATA_FILE) and os.path.getsize(DATA_FILE) > 0:
+        with open(DATA_FILE, "rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            needs_nl = rf.read(1) != b"\n"
+
+    with open(DATA_FILE, "a", encoding="utf-8") as f:
+        if needs_nl:
+            f.write("\n")
+        f.write(f"{data_year}|{slot_type}|{flag}|{name}|{is_superpower}\n")
 
     reload_caches()
 
@@ -1075,13 +1083,13 @@ async def admin_logs(callback: CallbackQuery):
         await callback.answer("⛔ Нет доступа!")
         return
 
-    log_file = "data/bot.log"
+    log_file = LOG_FILE
     if not os.path.exists(log_file):
         await callback.message.answer("❌ Лог-файл не найден.", reply_markup=back_to_admin_kb())
         return
 
-    with open(log_file, "r", encoding="utf-8") as f:
-        lines = f.readlines()[-50:]
+    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+        lines = list(deque(f, maxlen=50))
 
     content = "".join(lines)
     if len(content) > 4000:

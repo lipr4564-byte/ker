@@ -11,21 +11,20 @@ from logger import log
 async def check_member(bot: Bot, user_id: int) -> bool:
     """
     Проверить, является ли пользователь членом группы.
-    Возвращает True если состоит, False если нет/кикнут/забанен.
+    Возвращает True если состоит (включая muted/restricted), False если left/kicked/banned.
     """
     try:
         member = await bot.get_chat_member(chat_id=GROUP_ID, user_id=user_id)
-        return member.status not in ("left", "kicked", "banned", "restricted")
+        return member.status in ("creator", "administrator", "member") or (member.status == "restricted" and member.is_member)
     except TelegramBadRequest as e:
         log.warning(f"check_member TelegramBadRequest для {user_id}: {e}")
-        # Если бот не может проверить — пропускаем (не блокируем пользователя)
-        return True
+        return False
     except TelegramForbiddenError as e:
         log.warning(f"check_member TelegramForbiddenError для {user_id}: {e}")
-        return True
+        return False
     except Exception as e:
         log.error(f"check_member неизвестная ошибка для {user_id}: {e}")
-        return True
+        return False
 
 
 async def check_admin(bot: Bot, user_id: int, chat_id: int = GROUP_ID) -> bool:
