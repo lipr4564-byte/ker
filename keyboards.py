@@ -137,10 +137,10 @@ def _slot_buttons(
     if total_pages > 1:
         nav = []
         if page > 0:
-            nav.append(btn("◀️", f"slot_page_{page - 1}"))
-        nav.append(btn(f"{page + 1}/{total_pages}", "slot_noop"))
+            nav.append(btn("Пред.", f"slot_page_{page - 1}", "◀️"))
+        nav.append(btn(f"{page + 1}/{total_pages}", "slot_noop", "📅"))
         if page < total_pages - 1:
-            nav.append(btn("▶️", f"slot_page_{page + 1}"))
+            nav.append(btn("След.", f"slot_page_{page + 1}", "▶️"))
         builder.row(*nav)
 
     builder.row(btn("Назад", back_cb, "🔙"))
@@ -249,6 +249,8 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
         btn("Завоёвано", "admin_conquer", "🏴"),
         btn("Снять завоёвано", "admin_unconquer", "✅", style="success"),
     )
+    builder.row(btn("Снять все завоёвано", "admin_unconquer_all", "🗑️", style="danger"))
+    builder.row(btn("Основные лица проекта", "admin_staff", "👥"))
     builder.row(btn("Посмотреть логи", "admin_logs", "📋"))
     builder.row(btn("Перезагрузить кэш", "admin_reload_cache", "🔄"))
     builder.row(btn("Сбросить все регистрации", "admin_wipe_regs", "⚠️", style="danger"))
