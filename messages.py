@@ -5,12 +5,12 @@
 from html import escape
 from typing import List
 
-from config import STAFF, BOT_USERNAME
+from config import BOT_USERNAME
 from data_loader import (
     get_all_countries, get_mo, get_vice, get_pmcs,
     get_terror, get_other, get_superpowers, get_data_year,
 )
-from database import get_registrations, get_current_year, get_user_data, get_conquered_slots
+from database import get_registrations, get_current_year, get_user_data, get_conquered_slots, get_staff
 from premium_emoji import ce, pe
 
 MAX_REG_MESSAGE_LEN = 4000
@@ -18,32 +18,31 @@ MAX_REG_MESSAGE_LEN = 4000
 
 def format_user_mention(reg: dict) -> str:
     """
-    Форматировать упоминание пользователя.
-    Приоритет: username, full_name, данные из users.json, заглушка.
+    Форматировать кликабельную ссылку на пользователя (tg://user?id=...).
+    Если user_id отсутствует — откатывается на @username или имя.
     """
     username = reg.get("username")
     full_name = reg.get("full_name")
     user_id = reg.get("user_id")
 
-    if username and str(username).strip():
-        clean_uname = str(username).strip().lstrip("@")
-        return f"@{escape(clean_uname)}"
-
+    label = ""
     if full_name and str(full_name).strip():
-        return escape(str(full_name).strip())
-
-    if user_id:
+        label = escape(str(full_name).strip())
+    elif username and str(username).strip():
+        label = "@" + escape(str(username).strip().lstrip("@"))
+    elif user_id:
         user_data = get_user_data(user_id)
         if user_data:
-            uname = user_data.get("username")
             fname = user_data.get("full_name")
-            if uname and str(uname).strip():
-                clean_uname = str(uname).strip().lstrip("@")
-                return f"@{escape(clean_uname)}"
+            uname = user_data.get("username")
             if fname and str(fname).strip():
-                return escape(str(fname).strip())
+                label = escape(str(fname).strip())
+            elif uname and str(uname).strip():
+                label = "@" + escape(str(uname).strip().lstrip("@"))
 
-    return f"Пользователь #{user_id}" if user_id else "#?"
+    if user_id:
+        return f'<a href="tg://user?id={int(user_id)}">{label or f"Пользователь #{user_id}"}</a>'
+    return label or "#?"
 
 
 def _collect_section_lines(slots: List[dict], regs: dict) -> List[str]:
@@ -150,7 +149,7 @@ def build_reg_message(display_year: int = None) -> str:
 
     staff_lines = [
         f"{escape(str(role))} — {escape(str(uname))}"
-        for role, uname in STAFF.items()
+        for role, uname in get_staff().items()
     ]
     staff_text = "\n".join(staff_lines)
 

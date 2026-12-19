@@ -377,22 +377,31 @@ async def reg_superpower(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
+def _user_link(user_id, full_name: str = "", username: str = "") -> str:
+    label = str(full_name).strip() or (f"@{str(username).strip().lstrip('@')}" if username else f"ID {user_id}")
+    if user_id:
+        return f'<a href="tg://user?id={int(user_id)}">{esc(label)}</a>'
+    return esc(label)
+
+
 def describe(req):
     slot = req["slot"]
     title = "Приглашение ЧВК" if req["invite"] else "Заявка на позицию"
-    text = (f"{pe('📩')} <b>{title}</b> • {req['plan']['season'][0]}\n\n"
-            f"{pe('👤')} {esc(req['full_name'])} · <code>{req['user_id']}</code>\n"
-            f"{pe('📍')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b>")
+    link = _user_link(req["user_id"], req.get("full_name", ""), req.get("username", ""))
+    body = [
+        f"{pe('👤')} {link} · <code>{req['user_id']}</code>",
+        f"{pe('📍')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b>",
+    ]
     parent = req["plan"]["parent"]
     if parent:
-        text += f"\n{pe('🌍')} {esc(catalog()[parent]['name'])}"
+        body.append(f"{pe('🌍')} {esc(catalog()[parent]['name'])}")
     if req["invite"]:
-        text += "\nКонтракт сохраняет самостоятельный слот ЧВК."
+        body.append(f"{pe('🛡️')} Контракт сохраняет самостоятельный слот ЧВК.")
     elif req["plan"]["move"]:
-        text += f"\nПересадок использовано: {db.get_user_relocations(req['user_id'])} из {MAX_RELOCATIONS}."
+        body.append(f"{pe('🔄')} Пересадок использовано: <b>{db.get_user_relocations(req['user_id'])}/{MAX_RELOCATIONS}</b>.")
     if req["step"]:
-        text += "\nГлава страны согласен. Пересадка сверх лимита."
-    return text
+        body.append(f"{pe('✅')} Глава страны согласен. Пересадка сверх лимита.")
+    return f"{pe('📩')} <b>{title}</b> • {req['plan']['season'][0]}\n\n<blockquote>" + "\n".join(body) + "</blockquote>"
 
 
 async def notify(bot, uid, text, markup=None):
@@ -466,27 +475,32 @@ async def preview(event, state, slot):
     left = max(0, MAX_RELOCATIONS - used)
     regs = db.get_registrations()
 
-    lines = [f"{pe('🎯')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b>", ""]
+    info = []
     if plan["parent"]:
         parent_slot = catalog().get(plan["parent"])
         parent_label = f"{parent_slot['flag']} {esc(parent_slot['name'])}" if parent_slot else esc(plan["parent"])
         ruler = regs.get(plan["parent"]) or {}
-        ruler_contact = f"@{esc(ruler['username'])}" if ruler.get("username") else esc(ruler.get("full_name") or ruler.get("user_id", "?"))
-        lines.append(f"{pe('🌍')} Страна: {parent_label}")
-        lines.append(f"{pe('👑')} Одобряет глава: {ruler_contact}")
+        ruler_contact = _user_link(ruler.get("user_id"), ruler.get("full_name", ""), ruler.get("username", ""))
+        info.append(f"{pe('🌍')} Страна: {parent_label}")
+        info.append(f"{pe('👑')} Одобряет глава: {ruler_contact}")
     if slot["type"] == "superpower":
-        lines.append(f"{pe('👑')} Сверхдержава — заявку одобряет владелец проекта.")
+        info.append(f"{pe('👑')} Сверхдержава — заявку одобряет владелец проекта.")
     elif OWNER_ID in plan["reviewers"] and (not plan["parent"] or len(plan["reviewers"]) > 1):
-        lines.append(f"{pe('⚠️')} Требуется разрешение администрации.")
+        info.append(f"{pe('⚠️')} Требуется разрешение администрации.")
 
     if plan["move"]:
-        lines.append(f"{pe('🔄')} Осталось бесплатных переходов: <b>{left}/{MAX_RELOCATIONS}</b>")
+        info.append(f"{pe('🔄')} Осталось бесплатных переходов: <b>{left}/{MAX_RELOCATIONS}</b>")
         if left == 0:
-            lines.append(f"{pe('⚠️')} Лимит исчерпан — переход согласует администрация.")
+            info.append(f"{pe('⚠️')} Лимит исчерпан — переход согласует администрация.")
     else:
-        lines.append(f"{pe('🔄')} Бесплатные переходы: <b>{left}/{MAX_RELOCATIONS}</b> (первичная запись бесплатна)")
+        info.append(f"{pe('🔄')} Бесплатные переходы: <b>{left}/{MAX_RELOCATIONS}</b> (первичная запись бесплатна)")
 
-    lines.append("")
+    lines = [
+        f"{pe('🎯')} <b>{esc(slot['flag'])} {esc(slot['name'])}</b>",
+        "",
+        "<blockquote>" + "\n".join(info) + "</blockquote>",
+        "",
+    ]
     if plan["reviewers"]:
         lines.append(f"{pe('📩')} Отправить заявку?")
     else:
@@ -806,13 +820,15 @@ async def team(callback: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     choices = {}
     text = f"{pe('🤝')} <b>{esc(current['slot_name'])}</b>\n"
-    text += f"Самостоятельные пересадки — {db.get_user_relocations(uid)} из {MAX_RELOCATIONS}.\n"
+    team_lines = [f"{pe('🔄')} Самостоятельные пересадки: <b>{db.get_user_relocations(uid)}/{MAX_RELOCATIONS}</b>"]
     if key in slots and current["slot_type"] in ("country", "superpower"):
         for role, player in regs.items():
             if role in slots and player["slot_type"] in ("mo", "vice"):
                 if (find_parent_country(slots[role], slots[role]["year"]) or {}).get("key") == key:
-                    text += f"\n{esc(player['slot_name'])} — {esc(player['full_name'])}"
+                    p_link = _user_link(player.get("user_id"), player.get("full_name", ""), player.get("username", ""))
+                    team_lines.append(f"{pe('👤')} {esc(player['slot_name'])} — {p_link}")
         contract = next((k for k, r in regs.items() if r.get("contract") == key), None)
+        text += f"\n<blockquote>" + "\n".join(team_lines) + "</blockquote>"
         if not contract:
             text += "\n\nМожно пригласить одну зарегистрированную независимую ЧВК."
             conquered = db.get_conquered_slots()
@@ -823,8 +839,9 @@ async def team(callback: CallbackQuery, state: FSMContext):
                     kb.row(btn("Пригласить • " + r["slot_name"], "invite_" + token, "🛡️"))
     else:
         contract = key if current.get("contract") else None
+        text += f"\n<blockquote>" + "\n".join(team_lines) + "</blockquote>"
         if current["slot_type"] == "pmc" and not contract:
-            text += "\nНезависимая ЧВК. Приглашения появятся в заявках."
+            text += "\n\nНезависимая ЧВК. Приглашения появятся в заявках."
     if contract:
         pmc = regs[contract]
         country = regs[pmc["contract"]]
