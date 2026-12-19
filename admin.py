@@ -21,8 +21,9 @@ from database import (
     get_current_year, set_year, get_all_users,
     get_registrations, unregister_slot, unregister_user,
     get_user_registration, get_user_by_username,
-    conquer_slot, unconquer_slot, get_conquered_slots,
+    conquer_slot, unconquer_slot, get_conquered_slots, clear_conquered_slots,
     find_conquered_by_name, is_slot_conquered,
+    get_staff, set_staff_member,
     get_reg_message_id, set_reg_message_id,
     increment_relocations, wipe_all_registrations,
     get_user_data, register_slot, get_users_db, save_users_db,
@@ -58,6 +59,7 @@ class AdminStates(StatesGroup):
     waiting_create_slot_type = State()
     waiting_create_slot_name = State()
     waiting_create_slot_flag = State()
+    waiting_staff_value = State()
 
 
 def is_owner(user_id: int) -> bool:
@@ -301,6 +303,126 @@ async def handle_conquer_name(message: Message, state: FSMContext):
         reply_markup=admin_panel_kb()
     )
     await state.clear()
+
+
+@router.callback_query(F.data == "admin_unconquer_all")
+async def admin_unconquer_all(callback: CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("⛔ Нет доступа!", show_alert=True)
+        return
+
+    conquered = get_conquered_slots()
+    if not conquered:
+        await callback.answer("Нет завоёванных слотов!", show_alert=True)
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            btn("Да, снять все", "admin_unconquer_all_yes", "✅", style="danger"),
+            btn("Отмена", "back_admin", "❌"),
+        ]
+    ])
+    await callback.message.edit_text(
+        f"{pe('⚠️')} <b>Снять все метки «Завоёвано»?</b>\n\n"
+        f"Сейчас помечено слотов: <b>{len(conquered)}</b>.\n"
+        f"После подтверждения все они снова станут доступны.",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_unconquer_all_yes")
+async def admin_unconquer_all_yes(callback: CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("⛔ Нет доступа!", show_alert=True)
+        return
+
+    removed = clear_conquered_slots()
+    await _update_reg_msg(callback.bot, get_current_year())
+    await callback.message.edit_text(
+        f"{pe('✅')} Сняты все метки «Завоёвано»: <b>{removed}</b>.",
+        parse_mode="HTML",
+        reply_markup=admin_panel_kb(),
+    )
+    await callback.answer("Готово")
+
+
+@router.callback_query(F.data == "admin_staff")
+async def admin_staff(callback: CallbackQuery, state: FSMContext):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("⛔ Нет доступа!", show_alert=True)
+        return
+
+    await state.clear()
+    staff = get_staff()
+    roles = list(staff.items())
+    lines = [f"• <b>{esc(r)}:</b> {esc(v)}" for r, v in roles]
+    rows = [
+        [btn(f"Изменить: {r}", f"admin_staff_edit_{idx}", "✏️")]
+        for idx, (r, _) in enumerate(roles)
+    ]
+    rows.append([btn("В админ-панель", "back_admin", "🔙")])
+    await callback.message.edit_text(
+        f"{pe('👥')} <b>Основные лица проекта</b>\n\n"
+        f"<blockquote>{chr(10).join(lines)}</blockquote>\n\n"
+        f"Выбери роль, чтобы изменить контакт:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_staff_edit_"))
+async def admin_staff_edit(callback: CallbackQuery, state: FSMContext):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("⛔ Нет доступа!", show_alert=True)
+        return
+
+    roles = list(get_staff().keys())
+    try:
+        idx = int(callback.data.removeprefix("admin_staff_edit_"))
+        role = roles[idx]
+    except (ValueError, IndexError):
+        await callback.answer("Роль не найдена.", show_alert=True)
+        return
+
+    await state.update_data(staff_role=role)
+    await state.set_state(AdminStates.waiting_staff_value)
+    await callback.message.edit_text(
+        f"{pe('✏️')} Введи новое значение для роли <b>{esc(role)}</b> (например, <code>@username</code>):",
+        parse_mode="HTML",
+        reply_markup=back_to_admin_kb(),
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_staff_value, F.chat.type == ChatType.PRIVATE)
+async def handle_staff_value(message: Message, state: FSMContext):
+    if not is_owner(message.from_user.id):
+        return
+    if not message.text:
+        return await message.answer("Отправь контакт текстом (например, @username).", reply_markup=back_to_admin_kb())
+
+    value = message.text.strip()
+    if not 1 <= len(value) <= 64 or any(c in value for c in "\r\n<>"):
+        return await message.answer("Некорректное значение (1–64 символа).", reply_markup=back_to_admin_kb())
+
+    data = await state.get_data()
+    role = data.get("staff_role")
+    if not role:
+        await state.clear()
+        return await message.answer("Выбор роли устарел.", reply_markup=admin_panel_kb())
+
+    set_staff_member(role, value)
+    await state.clear()
+    await _update_reg_msg(message.bot, get_current_year())
+    await message.answer(
+        f"{pe('✅')} Обновлено: <b>{esc(role)}</b> → {esc(value)}\n"
+        f"Сводка в группе обновлена.",
+        parse_mode="HTML",
+        reply_markup=admin_panel_kb(),
+    )
 
 
 @router.callback_query(F.data == "admin_unconquer")

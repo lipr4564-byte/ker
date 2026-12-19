@@ -14,6 +14,7 @@ from config import (
     WIPE_FILE,
     REQUESTS_FILE,
     REQUEST_TTL_HOURS,
+    STAFF,
 )
 
 
@@ -341,6 +342,27 @@ def is_slot_conquered(slot_key: str) -> bool:
 
 def get_conquered_slots() -> dict:
     return _load_conquered()
+
+
+def get_staff() -> dict:
+    """Получить актуальный список основных лиц (с учётом правок из /admin)."""
+    db = get_db()
+    saved = db.get("staff")
+    result = dict(STAFF)
+    if isinstance(saved, dict):
+        for role, val in saved.items():
+            if role in result and str(val).strip():
+                result[role] = str(val).strip()
+    return result
+
+
+def set_staff_member(role: str, value: str):
+    """Сохранить обновлённое значение для роли в основных лицах проекта."""
+    db = get_db()
+    staff = dict(db.get("staff") or {})
+    staff[role] = value.strip()
+    db["staff"] = staff
+    save_db(db)
 
 
 def find_conquered_by_name(name: str) -> Optional[tuple]:
